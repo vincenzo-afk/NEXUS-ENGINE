@@ -17,14 +17,14 @@ FROM debian:bookworm-slim AS index
 ADD https://github.com/vincenzo-afk/NEXUS-ENGINE/releases/download/web-index/web-index.tar.gz /tmp/
 RUN mkdir /data && tar -xzf /tmp/web-index.tar.gz -C /data && test -s /data/index.nxi
 COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
-COPY hosted/nexus.toml /hosted/nexus.toml
+COPY hosted /hosted
 # Fails the build, and so keeps the site as it is, if the index is unreadable.
 RUN nexus stats --config /hosted/nexus.toml
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
 COPY --from=index /data /data
-COPY hosted/nexus.toml /hosted/nexus.toml
+COPY hosted /hosted
 USER nobody
 EXPOSE 80
 # Vercel replaces X-Forwarded-For itself, so visitors cannot forge it.

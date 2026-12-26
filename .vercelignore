@@ -1,8 +1,8 @@
-*
-!Cargo.toml
-!Cargo.lock
-!build.rs
-!src
-!frontend
-!hosted
-!Dockerfile.vercel
+.git
+.github
+.vercel
+.env*
+target
+docs
+scripts
+data
