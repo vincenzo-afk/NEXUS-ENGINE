@@ -11,7 +11,7 @@ use crate::index::vocabulary::TermId;
 use crate::index::Index;
 use crate::query::{CompareOp, QueryNode};
 use crate::spellcheck::BoundedLevenshtein;
-use crate::text::is_unindexable;
+use crate::text::{is_question_word, is_unindexable};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -75,10 +75,19 @@ impl MatchSet {
     }
 }
 
-/// A distinct index term that took part in the query.
+/// A distinct word that took part in the query.
 pub(super) struct QueryTerm<'a> {
-    pub text: &'a str,
+    /// The word as indexed, along with its other forms if they counted as
+    /// the same word ("vaccines", "vaccine").
+    pub forms: Vec<&'a str>,
     pub document_frequency: usize,
+}
+
+/// A word of a query that [`Evaluator::evaluate_loosely`] did not insist on.
+pub(super) struct OptionalWord<'a> {
+    pub text: &'a str,
+    /// Its place in [`Evaluator::terms`]; `None` if no document has it.
+    pub slot: Option<u32>,
 }
 
 type Filter<'a> = Box<dyn Fn(DocId) -> bool + 'a>;
@@ -89,11 +98,71 @@ pub(super) struct Evaluator<'a> {
     /// Every term seen so far; [`Hit::term`] points in here.
     pub terms: Vec<QueryTerm<'a>>,
     slots: HashMap<TermId, u32>,
+    /// Slots of words that matched in several forms, by the sorted IDs.
+    group_slots: HashMap<Vec<TermId>, u32>,
+    /// Whether words match only as typed; see [`QueryNode::Not`].
+    exact: bool,
+    /// The words that documents may lack, if that was allowed.
+    pub optional: Vec<OptionalWord<'a>>,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(index: &'a Index, now_unix: i64) -> Self {
-        Evaluator { index, now_unix, terms: Vec::new(), slots: HashMap::new() }
+        Evaluator {
+            index,
+            now_unix,
+            terms: Vec::new(),
+            slots: HashMap::new(),
+            group_slots: HashMap::new(),
+            exact: false,
+            optional: Vec::new(),
+        }
+    }
+
+    /// Like [`Self::evaluate`], but if few documents contain every word of
+    /// the query, returns those with any of them. Phrases, filters and
+    /// exclusions always hold. Fills in [`Self::optional`] so that the caller
+    /// can rank incomplete matches by what they lack.
+    pub fn evaluate_loosely(&mut self, node: &'a QueryNode) -> MatchSet {
+        const ENOUGH: usize = 10;
+        let strict = self.evaluate(node);
+        let mut clauses = Vec::new();
+        flatten(node, &mut clauses);
+        let (mut words, required): (Vec<_>, Vec<_>) =
+            clauses.into_iter().partition(|clause| matches!(clause, QueryNode::Term(_)));
+        words.retain(|word| !matches!(word, QueryNode::Term(w) if is_unindexable(w) || is_question_word(w)));
+        if strict.docs.len() >= ENOUGH || words.len() < 2 {
+            return strict;
+        }
+        let mut found = MatchSet::default();
+        for word in words {
+            let QueryNode::Term(text) = word else { continue };
+            let (slot, documents) = match self.word(text) {
+                Some((slot, lists)) => (Some(slot), any_form(slot, &lists)),
+                None => (None, MatchSet::default()),
+            };
+            self.optional.push(OptionalWord { text, slot });
+            found = union(found, documents);
+        }
+        for clause in required {
+            found = if let Some(filter) = self.filter(clause) {
+                found.docs.retain(|m| filter(m.doc_id));
+                found
+            } else if let QueryNode::Not(inner) = clause {
+                let excluded = self.excluded(inner);
+                subtract(found, &excluded)
+            } else {
+                intersect(&found, &self.evaluate(clause))
+            };
+        }
+        found
+    }
+
+    fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {
+        let outer = std::mem::replace(&mut self.exact, true);
+        let found = self.evaluate(node);
+        self.exact = outer;
+        found
     }
 
     pub fn evaluate(&mut self, node: &'a QueryNode) -> MatchSet {
@@ -103,8 +172,8 @@ impl<'a> Evaluator<'a> {
             return all;
         }
         match node {
-            QueryNode::Term(term) => match self.postings(term) {
-                Some((slot, list)) => single_term(slot, list),
+            QueryNode::Term(term) => match self.word(term) {
+                Some((slot, lists)) => any_form(slot, &lists),
                 None => MatchSet::default(),
             },
             QueryNode::Phrase(words) => self.phrase(words),
@@ -131,7 +200,8 @@ impl<'a> Evaluator<'a> {
                 .reduce(union)
                 .unwrap_or_default(),
             QueryNode::Not(inner) => {
-                let excluded = self.evaluate(inner);
+                // Leaving out "windows" must not leave out "window".
+                let excluded = self.excluded(inner);
                 subtract(self.all_documents(), &excluded)
             }
             _ => unreachable!("every remaining node type is a filter"),
@@ -149,7 +219,7 @@ impl<'a> Evaluator<'a> {
         let terms = &mut self.terms;
         *self.slots.entry(id).or_insert_with(|| {
             terms.push(QueryTerm {
-                text: index.vocabulary.term_for_id(id).unwrap_or_default(),
+                forms: vec![index.vocabulary.term_for_id(id).unwrap_or_default()],
                 document_frequency: list.document_frequency(),
             });
             terms.len() as u32 - 1
@@ -163,6 +233,46 @@ impl<'a> Evaluator<'a> {
         Some((self.slot(id, list), list))
     }
 
+    /// The posting lists of a word and of its other forms, which count as
+    /// one term. `None` if no document has any of them.
+    fn word(&mut self, word: &str) -> Option<(u32, Vec<&'a PostingList>)> {
+        let index = self.index;
+        let other_forms = if self.exact { Vec::new() } else { crate::text::other_forms(word) };
+        let mut found: Vec<(TermId, &PostingList)> = std::iter::once(word)
+            .chain(other_forms.iter().map(String::as_str))
+            .filter_map(|form| {
+                let id = index.vocabulary.get(form)?;
+                Some((id, index.inverted.postings_for(id)?))
+            })
+            .filter(|(_, list)| list.document_frequency() > 0)
+            .collect();
+        found.sort_unstable_by_key(|(id, _)| *id);
+        let slot = match found.as_slice() {
+            [] => return None,
+            [(id, list)] => self.slot(*id, list),
+            _ => {
+                let terms = &mut self.terms;
+                *self.group_slots.entry(found.iter().map(|(id, _)| *id).collect()).or_insert_with(|| {
+                    terms.push(QueryTerm {
+                        forms: found
+                            .iter()
+                            .map(|(id, _)| index.vocabulary.term_for_id(*id).unwrap_or_default())
+                            .collect(),
+                        // Close enough: most documents with the rarer form
+                        // also have the more common one.
+                        document_frequency: found
+                            .iter()
+                            .map(|(_, list)| list.document_frequency())
+                            .max()
+                            .unwrap_or(0),
+                    });
+                    terms.len() as u32 - 1
+                })
+            }
+        };
+        Some((slot, found.into_iter().map(|(_, list)| list).collect()))
+    }
+
     /// Conjunction. Terms run rarest first, so each step only has to look up
     /// the few documents still in play; filters and exclusions run last, on
     /// what is left.
@@ -171,6 +281,13 @@ impl<'a> Evaluator<'a> {
         let mut excluded = Vec::new();
         let mut filters: Vec<Filter<'a>> = Vec::new();
         let mut skipped = false;
+        // "how do vaccines work": the answer need not say "how". A search
+        // made of nothing but such words does mean them.
+        let has_subject = children.iter().any(|child| match child {
+            QueryNode::Term(term) => !is_unindexable(term) && !is_question_word(term),
+            QueryNode::Not(_) => false,
+            _ => self.filter(child).is_none(),
+        });
         for child in children {
             if let Some(filter) = self.filter(child) {
                 filters.push(filter);
@@ -180,6 +297,8 @@ impl<'a> Evaluator<'a> {
                 // "how to boil an egg": `to` and `an` are never indexed, so
                 // requiring them would rule out every document.
                 skipped = true;
+            } else if has_subject && matches!(child, QueryNode::Term(term) if is_question_word(term)) {
+                continue;
             } else {
                 positive.push(child);
             }
@@ -194,8 +313,8 @@ impl<'a> Evaluator<'a> {
             result = Some(match (result, child) {
                 (None, child) => self.evaluate(child),
                 (Some(found), _) if found.docs.is_empty() => return found,
-                (Some(found), QueryNode::Term(term)) => match self.postings(term) {
-                    Some((slot, list)) => intersect_term(&found, slot, list),
+                (Some(found), QueryNode::Term(term)) => match self.word(term) {
+                    Some((slot, lists)) => intersect_term(&found, slot, &lists),
                     None => return MatchSet::default(),
                 },
                 (Some(found), child) => intersect(&found, &self.evaluate(child)),
@@ -207,7 +326,7 @@ impl<'a> Evaluator<'a> {
             if result.docs.is_empty() {
                 break;
             }
-            let excluded = self.evaluate(inner);
+            let excluded = self.excluded(inner);
             result = subtract(result, &excluded);
         }
         result
@@ -436,6 +555,19 @@ fn compare<T: PartialOrd>(value: T, op: CompareOp, threshold: T) -> bool {
     }
 }
 
+/// The clauses of a conjunction, including nested ones.
+fn flatten<'a>(node: &'a QueryNode, clauses: &mut Vec<&'a QueryNode>) {
+    match node {
+        QueryNode::And(children) => children.iter().for_each(|child| flatten(child, clauses)),
+        _ => clauses.push(node),
+    }
+}
+
+/// Documents with at least one form of a word, counted as one term.
+fn any_form(term: u32, lists: &[&PostingList]) -> MatchSet {
+    lists.iter().map(|list| single_term(term, list)).reduce(union).unwrap_or_default()
+}
+
 fn single_term(term: u32, list: &PostingList) -> MatchSet {
     let ids = list.doc_ids();
     MatchSet {
@@ -463,19 +595,21 @@ fn seek(ids: &[DocId], from: usize, target: DocId) -> usize {
     low + ids[low..high].partition_point(|&id| id < target)
 }
 
-fn intersect_term(found: &MatchSet, term: u32, list: &PostingList) -> MatchSet {
-    let ids = list.doc_ids();
+/// The documents of `found` that have the word whose forms are in `lists`.
+fn intersect_term(found: &MatchSet, term: u32, lists: &[&PostingList]) -> MatchSet {
     let mut result = MatchSet::default();
-    let mut at = 0;
+    let mut cursors = vec![0; lists.len()];
     for m in &found.docs {
-        at = seek(ids, at, m.doc_id);
-        match ids.get(at) {
-            None => break,
-            Some(&id) if id == m.doc_id => {
-                result.push(m.doc_id, m.exact_phrase, found.hits(m));
-                result.merge_into_last(false, &[Hit { term, frequency: list.term_frequency(at) }]);
+        let mut frequency = 0;
+        for (list, at) in lists.iter().zip(&mut cursors) {
+            *at = seek(list.doc_ids(), *at, m.doc_id);
+            if list.doc_ids().get(*at) == Some(&m.doc_id) {
+                frequency += list.term_frequency(*at);
             }
-            Some(_) => {}
+        }
+        if frequency > 0 {
+            result.push(m.doc_id, m.exact_phrase, found.hits(m));
+            result.merge_into_last(false, &[Hit { term, frequency }]);
         }
     }
     result
@@ -616,7 +750,7 @@ mod tests {
     /// each operator on random documents and random query trees.
     #[test]
     fn agrees_with_a_naive_evaluator_on_random_queries() {
-        const WORDS: &[&str] = &["alpha", "alps", "beta", "bet", "gamma", "delta", "the", "of"];
+        const WORDS: &[&str] = &["alpha", "alps", "beta", "bet", "gamma", "delta", "deltas", "the", "of"];
         let mut rng = rand::rngs::StdRng::seed_from_u64(11);
         let mut index = Index::new();
         let mut documents: Vec<(DocId, Vec<&str>)> = Vec::new();
@@ -655,10 +789,16 @@ mod tests {
         }
 
         fn naive(node: &QueryNode, id: DocId, words: &[&str]) -> bool {
+            check(node, id, words, false)
+        }
+
+        fn check(node: &QueryNode, id: DocId, words: &[&str], exact: bool) -> bool {
             let indexed = |word: &&str| !is_unindexable(word);
             let distance = crate::spellcheck::levenshtein_distance;
             match node {
-                QueryNode::Term(t) => words.iter().filter(|w| indexed(w)).any(|w| w == t),
+                QueryNode::Term(t) => words.iter().filter(|w| indexed(w)).any(|w| {
+                    w == t || !exact && w.trim_end_matches('s') == t.trim_end_matches('s') && w.starts_with("delta")
+                }),
                 QueryNode::Prefix(p) => words.iter().filter(|w| indexed(w)).any(|w| w.starts_with(p)),
                 QueryNode::Fuzzy { term, max_distance } => {
                     words.iter().filter(|w| indexed(w)).any(|w| distance(term, w) <= *max_distance)
@@ -683,10 +823,10 @@ mod tests {
                     if only_negative && kept.len() < children.len() {
                         return false;
                     }
-                    kept.iter().all(|c| naive(c, id, words))
+                    kept.iter().all(|c| check(c, id, words, exact))
                 }
-                QueryNode::Or(children) => children.iter().any(|c| naive(c, id, words)),
-                QueryNode::Not(inner) => !naive(inner, id, words),
+                QueryNode::Or(children) => children.iter().any(|c| check(c, id, words, exact)),
+                QueryNode::Not(inner) => !check(inner, id, words, true),
                 _ => unreachable!(),
             }
         }

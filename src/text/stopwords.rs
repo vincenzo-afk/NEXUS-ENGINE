@@ -20,6 +20,19 @@ const STOPWORDS: &[&str] = &[
     "her", "their", "our", "my", "your",
 ];
 
+/// Words that make a question out of a search. They are indexed, so that
+/// quoting them works, but a page need not contain them to be the answer.
+const QUESTION_WORDS: &[&str] = &[
+    "about", "am", "any", "could", "how", "me", "should", "some", "there", "what", "when", "where",
+    "which", "who", "whom", "whose", "why", "would",
+];
+
+/// Whether `word` (normalized) only phrases the question: the "how" of "how
+/// do vaccines work".
+pub fn is_question_word(word: &str) -> bool {
+    QUESTION_WORDS.contains(&word)
+}
+
 static STOPWORD_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
 
 /// Returns `true` if `word` is a stop word. `word` is expected to already be

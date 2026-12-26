@@ -174,7 +174,9 @@ impl Autocomplete {
             return None;
         }
         let word = crate::text::normalize(word);
-        if self.terms.binary_search_by(|(term, _)| (**term).cmp(word.as_str())).is_ok() {
+        let is_known = |word: &str| self.terms.binary_search_by(|(term, _)| (**term).cmp(word)).is_ok();
+        // Searching for "vaccines" finds "vaccine", so it needs no correction.
+        if is_known(&word) || crate::text::other_forms(&word).iter().any(|form| is_known(form)) {
             return None;
         }
         // Two changes in a short word make a different word, not a typo.

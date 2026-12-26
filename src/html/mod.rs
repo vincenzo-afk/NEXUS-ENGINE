@@ -9,7 +9,7 @@
 //! doesn't.
 
 use log::{debug, info};
-use scraper::{Html, Selector};
+use scraper::{Html, Node, Selector};
 
 /// A single outbound hyperlink found in a page, before URL resolution.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,9 +31,11 @@ pub struct ExtractedContent {
     pub meta_description: String,
     /// `<h1>`-`<h6>` text, in document order.
     pub headings: Vec<String>,
-    /// Body paragraph and other flow-text content, in document order,
-    /// with script/style/nav/footer/ad chrome removed.
+    /// Body paragraphs, list items, table rows and other blocks of text, in
+    /// document order, with script/style/nav/footer/ad chrome removed.
     pub paragraphs: Vec<String>,
+    /// Blocks that are nothing but links, such as menus and "see also" lists.
+    pub link_lists: Vec<String>,
     /// `alt` text of every `<img>` with non-empty alt text.
     pub image_alt_texts: Vec<String>,
     /// Outbound `<a href="...">` links found anywhere in the document.
@@ -50,25 +52,19 @@ pub struct ExtractedContent {
 }
 
 impl ExtractedContent {
-    /// The full indexable text of the page: title, headings, and
-    /// paragraphs concatenated. This (not the raw HTML) is what gets
-    /// tokenized and indexed.
+    /// The full indexable text of the page, one block per line. This (not
+    /// the raw HTML) is what gets tokenized and indexed. Running text comes
+    /// before headings and lists of links, because excerpts prefer what
+    /// comes first.
     pub fn indexable_text(&self) -> String {
-        let mut parts: Vec<&str> =
-            Vec::with_capacity(2 + self.headings.len() + self.paragraphs.len());
-        parts.push(self.title.as_str());
-        parts.push(self.meta_description.as_str());
-        for h in &self.headings {
-            parts.push(h.as_str());
-        }
-        for p in &self.paragraphs {
-            parts.push(p.as_str());
-        }
-        for a in &self.image_alt_texts {
-            parts.push(a.as_str());
-        }
-        parts.retain(|s| !s.is_empty());
-        parts.join(" \n ")
+        let blocks = [&self.paragraphs, &self.headings, &self.link_lists, &self.image_alt_texts];
+        [&self.title, &self.meta_description]
+            .into_iter()
+            .chain(blocks.into_iter().flatten())
+            .map(String::as_str)
+            .filter(|block| !block.is_empty())
+            .collect::<Vec<_>>()
+            .join(" \n ")
     }
 }
 
@@ -76,7 +72,7 @@ impl ExtractedContent {
 /// scripts, styles, and structural/decorative chrome that isn't the
 /// article itself.
 const NOISE_TAGS: &[&str] = &[
-    "script", "style", "noscript", "nav", "footer", "header", "aside", "form", "button", "svg",
+    "head", "script", "style", "noscript", "nav", "footer", "header", "aside", "form", "button", "svg",
     "iframe", "template",
 ];
 
@@ -95,6 +91,22 @@ const NOISE_HINTS: &[&str] = &[
     "breadcrumb",
     "social-share",
     "comment-section",
+];
+
+/// Whole class names that mark parts of an article which are not its text:
+/// tables of contents, footnotes, maintenance notices.
+const NOISE_CLASSES: &[&str] = &[
+    "toc", "navbox", "reflist", "reference", "references", "hatnote", "catlinks", "ambox",
+    "mw-editsection", "mw-jump-link",
+];
+
+/// Elements that start a new block of text. Everything else is part of the
+/// sentence around it: `<a>`, `<b>`, `<code>`...
+const BLOCK_TAGS: &[&str] = &[
+    "address", "article", "blockquote", "body", "caption", "center", "dd", "details", "dialog",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "li", "main", "ol", "option", "p", "pre", "section", "select", "summary", "table",
+    "tbody", "textarea", "tfoot", "thead", "tr", "ul",
 ];
 
 /// Parses `html` and extracts title, headings, paragraphs, metadata, alt
@@ -152,33 +164,7 @@ pub fn extract(html: &str) -> ExtractedContent {
         }
     }
 
-    if let Ok(sel) = Selector::parse("h1, h2, h3, h4, h5, h6") {
-        for el in document.select(&sel) {
-            if is_noise(&el) {
-                continue;
-            }
-            let text = collapse_whitespace(&el.text().collect::<String>());
-            if !text.is_empty() {
-                result.headings.push(text);
-            }
-        }
-    }
-
-    if let Ok(sel) = Selector::parse("p, li, td, blockquote, article, section, div") {
-        for el in document.select(&sel) {
-            if is_noise(&el) {
-                continue;
-            }
-            // Only take text belonging directly to this element (its
-            // immediate text nodes), to avoid emitting the same sentence
-            // once per ancestor container (e.g. once for `<div>`, again
-            // for the `<p>` inside it).
-            let text = collapse_whitespace(&direct_text(&el));
-            if text.split_whitespace().count() >= 3 {
-                result.paragraphs.push(text);
-            }
-        }
-    }
+    collect_text(&document, &mut result);
 
     if let Ok(sel) = Selector::parse("img[alt]") {
         for el in document.select(&sel) {
@@ -213,11 +199,6 @@ pub fn extract(html: &str) -> ExtractedContent {
         }
     }
 
-    // Deduplicate paragraphs that were captured at multiple nesting levels
-    // (e.g. a `<div><p>text</p></div>` where neither `direct_text` call
-    // fully avoided the overlap because the div had no other text).
-    result.paragraphs.dedup();
-
     info!(
         "extracted: title='{}', paragraphs={}, links={}",
         result.title,
@@ -227,44 +208,121 @@ pub fn extract(html: &str) -> ExtractedContent {
     result
 }
 
-/// Returns `true` if `element` (or, heuristically, its class/id) looks
-/// like non-content chrome, or if it's nested inside a hard-noise tag.
-fn is_noise(element: &scraper::ElementRef) -> bool {
-    for ancestor in element.ancestors() {
-        if let Some(el) = scraper::ElementRef::wrap(ancestor) {
-            let tag = el.value().name();
-            if NOISE_TAGS.contains(&tag) {
-                return true;
+/// Text collected since the last block boundary.
+#[derive(Default)]
+struct Block {
+    text: String,
+    /// How many bytes of `text` are inside links.
+    linked: usize,
+}
+
+impl Block {
+    fn finish(&mut self, is_heading: bool, result: &mut ExtractedContent) {
+        let text = collapse_whitespace(&self.text);
+        let only_links = self.linked * 10 >= self.text.trim().len() * 9;
+        self.text.clear();
+        self.linked = 0;
+        if is_heading {
+            if !text.is_empty() {
+                result.headings.push(text);
             }
-            if has_noise_hint(&el) {
-                return true;
+        } else if text.split_whitespace().nth(2).is_some() {
+            let blocks = if only_links { &mut result.link_lists } else { &mut result.paragraphs };
+            if blocks.last() != Some(&text) {
+                blocks.push(text);
             }
         }
     }
-    has_noise_hint(element)
 }
 
-fn has_noise_hint(element: &scraper::ElementRef) -> bool {
-    let class = element.value().attr("class").unwrap_or("").to_lowercase();
-    let id = element.value().attr("id").unwrap_or("").to_lowercase();
-    NOISE_HINTS
-        .iter()
-        .any(|hint| class.contains(hint) || id.contains(hint))
-}
-
-/// Collects text from only the *direct* text-node children of `element`
-/// (not descendant elements), so container elements don't duplicate text
-/// already captured by their children.
-fn direct_text(element: &scraper::ElementRef) -> String {
-    use scraper::node::Node;
-    let mut out = String::new();
-    for child in element.children() {
-        if let Node::Text(text) = child.value() {
-            out.push_str(text);
-            out.push(' ');
+/// Collects the page's text block by block, the way a browser lays it out: a
+/// sentence stays whole, including the words that are links or emphasized.
+/// Walks the tree without recursion, as pages can nest arbitrarily deep.
+fn collect_text(document: &Html, result: &mut ExtractedContent) {
+    let mut block = Block::default();
+    let (mut headings, mut links) = (0usize, 0usize);
+    let mut node = document.tree.root();
+    loop {
+        let mut skipped = false;
+        match node.value() {
+            Node::Text(text) => {
+                block.text.push_str(text);
+                if links > 0 {
+                    block.linked += text.trim().len();
+                }
+            }
+            Node::Element(element) => {
+                let tag = element.name();
+                if is_noise(element) {
+                    skipped = true;
+                } else if BLOCK_TAGS.contains(&tag) {
+                    block.finish(headings > 0, result);
+                    headings += usize::from(is_heading(tag));
+                } else if matches!(tag, "br" | "td" | "th") {
+                    block.text.push(' ');
+                } else if tag == "a" {
+                    links += 1;
+                }
+            }
+            _ => {}
+        }
+        if !skipped {
+            if let Some(child) = node.first_child() {
+                node = child;
+                continue;
+            }
+        }
+        // Leave this node, and every parent it was the last child of.
+        loop {
+            if let (false, Node::Element(element)) = (skipped, node.value()) {
+                let tag = element.name();
+                if BLOCK_TAGS.contains(&tag) {
+                    block.finish(headings > 0, result);
+                    headings -= usize::from(is_heading(tag));
+                } else if tag == "a" {
+                    links -= 1;
+                }
+            }
+            skipped = false;
+            if let Some(next) = node.next_sibling() {
+                node = next;
+                break;
+            }
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => {
+                    block.finish(false, result);
+                    return;
+                }
+            }
         }
     }
-    out
+}
+
+fn is_heading(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+/// Whether an element, with everything in it, is chrome or invisible rather
+/// than content.
+fn is_noise(element: &scraper::node::Element) -> bool {
+    let tag = element.name();
+    if NOISE_TAGS.contains(&tag) {
+        return true;
+    }
+    if matches!(tag, "html" | "body") {
+        return false;
+    }
+    if element.attr("hidden").is_some() || element.attr("role") == Some("navigation") {
+        return true;
+    }
+    if element.attr("style").is_some_and(|style| style.replace(' ', "").contains("display:none")) {
+        return true;
+    }
+    let class = element.attr("class").unwrap_or_default().to_lowercase();
+    let id = element.attr("id").unwrap_or_default().to_lowercase();
+    NOISE_HINTS.iter().any(|hint| class.contains(hint) || id.contains(hint))
+        || class.split_whitespace().any(|name| NOISE_CLASSES.contains(&name))
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -373,5 +431,31 @@ mod tests {
         assert!(text.contains("Rust Ownership Explained"));
         assert!(text.contains("ownership model"));
         assert!(text.contains("borrow checker"));
+    }
+
+    #[test]
+    fn keeps_sentences_whole() {
+        let content = extract(
+            r##"<body><h2>What <em>it</em> is</h2><p><b>Language</b> is a <a href="/s">structured
+            system</a> of <a href="/c">communication</a>.<sup class="reference">[1]</sup></p>
+            <ul class="toc"><li>Table of contents entry</li></ul>
+            <ul><li><a href="/a">Animal language and its study</a></li></ul>
+            <span style="display: none">not visible at all</span>
+            <table><tr><th>Height</th><td>330 m</td></tr></table>
+            <dl><dt>push</dt><dd>Adds one to the end</dd></dl></body>"##,
+        );
+        assert_eq!(content.headings, ["What it is"]);
+        assert_eq!(
+            content.paragraphs,
+            ["Language is a structured system of communication.", "Height 330 m", "Adds one to the end"]
+        );
+        assert_eq!(content.link_lists, ["Animal language and its study"]);
+    }
+
+    #[test]
+    fn survives_extreme_nesting() {
+        let depth = 20_000;
+        let html = format!("{}deep text in here{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        assert_eq!(extract(&html).paragraphs, ["deep text in here"]);
     }
 }

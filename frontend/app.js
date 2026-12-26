@@ -242,6 +242,14 @@
     $('instant-answer').hidden = !answer;
     $('instant-answer').textContent = answer ? answer.display : '';
 
+    const summary = data.summary;
+    $('summary').hidden = !summary;
+    if (summary) {
+      $('summary-title').textContent = summary.title;
+      $('summary-text').textContent = summary.text;
+      $('summary-link').href = safeUrl(summary.url);
+    }
+
     const seconds = (data.took_ms || 0) / 1000;
     const time = seconds < 0.001 ? 'under 0.001' : seconds.toFixed(3);
     $('results-stats').textContent = state.results.length
@@ -447,6 +455,11 @@
       const snippet = make('p', 'result-snippet');
       appendMarked(snippet, result.snippet);
       item.append(snippet);
+    }
+    if (result.missing && result.missing.length) {
+      const missing = make('p', 'result-missing', 'Missing: ');
+      result.missing.forEach((word, i) => missing.append(i ? ' ' : '', make('s', '', word)));
+      item.append(missing);
     }
 
     const extra = make('p', 'result-extra');

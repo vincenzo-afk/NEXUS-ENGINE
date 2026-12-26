@@ -9,7 +9,7 @@ nexus=${NEXUS_BIN:-nexus}
 
 # Encyclopedia articles: exactly the listed pages, all from one site.
 sed 's/^max_pages_per_domain = .*/max_pages_per_domain = 0/' "$hosted/nexus.toml" > "$data/topics.toml"
-"$nexus" crawl --config "$data/topics.toml" --seed-file "$hosted/topics.txt" --max-depth 0 --max-pages 1000
+"$nexus" crawl --config "$data/topics.toml" --seed-file "$hosted/topics.txt" --max-depth 0 --max-pages 3000
 rm -f "$data/queue.nxq"
 
 # Everything else: follow links, a few pages from each site.

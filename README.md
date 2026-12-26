@@ -62,7 +62,7 @@ The executable parses CLI input and dispatches to the library modules. The HTTP 
 
 | Area | Verified technology |
 | --- | --- |
-| Language and edition | Rust 2021; package version `0.3.0`. [1] |
+| Language and edition | Rust 2021; package version `0.5.0`. [1] |
 | CLI | `clap` 4.4.18 with derived subcommands. [1] [2] |
 | HTTP and WebSocket | `tiny_http` 0.12 and `tungstenite` 0.21. [1] |
 | Crawl and extraction | `reqwest`, `scraper`, `quick-xml`, `pdf-extract`, and format-specific extractors. [1] |
@@ -141,7 +141,9 @@ nexus search "release notes" --mode both --limit 10
 
 The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first. When nothing matches, the page links to the same search on other engines.
 
-Results come with spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
+Singular and plural forms find each other (`batteries`, `battery`), question words such as "how" need not appear on a page, and when few pages contain every word, pages with most of them follow, marked with what is missing. Put words in quotes to match them exactly, or write `AND` between them to require all.
+
+Results come with a summary when the index has a Wikipedia article about exactly the query, spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
 
 ### Desktop, Android and other devices
 

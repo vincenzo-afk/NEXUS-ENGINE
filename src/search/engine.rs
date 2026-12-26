@@ -4,7 +4,7 @@
 use log::info;
 use serde::{Deserialize, Serialize};
 
-use super::matching::{Evaluator, MatchSet};
+use super::matching::{Evaluator, MatchSet, OptionalWord};
 use crate::document::{DocId, DocumentMetadata};
 use crate::index::Index;
 use crate::query::QueryNode;
@@ -106,6 +106,11 @@ pub struct SearchResult {
     /// of a query term, which is what `search::snippet` does today —
     /// consuming this offset there is a follow-up, not done in this pass.
     pub best_chunk_span: Option<(u32, u32)>,
+    /// `true` if the title is what was searched for, word for word.
+    pub title_is_query: bool,
+    /// Words of the query that this document does not contain. Only with
+    /// [`crate::config::RankingConfig::partial_matches`].
+    pub missing: Vec<String>,
 }
 
 /// The result of a search: the paginated result page, plus counts useful
@@ -324,7 +329,8 @@ fn search_with_personalization(
     info!("search query: {:?} (mode={:?})", query, mode);
     let now_unix = chrono::Utc::now().timestamp();
     let mut evaluator = Evaluator::new(index, now_unix);
-    let matches = evaluator.evaluate(query);
+    let matches =
+        if config.partial_matches { evaluator.evaluate_loosely(query) } else { evaluator.evaluate(query) };
 
     let mut ranked = rank(index, query, config, &evaluator, &matches, clicks, mode, ctx, now_unix);
     if mode == SearchMode::Both {
@@ -370,16 +376,49 @@ fn search_with_personalization(
 /// Whether a lowercase page title consists of exactly the query's words, not
 /// counting a site name after a separator ("language - wikipedia") or a
 /// qualifier in brackets ("python (programming language)").
-fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q str> + Clone) -> bool {
-    let up_to = |separators: &[&str], text: &str| {
-        separators.iter().filter_map(|separator| text.find(separator)).min().unwrap_or(text.len())
+///
+/// `terms` lists the forms in which each word of the query counts.
+fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q [&'q str]> + Clone) -> bool {
+    const SEPARATORS: [&str; 5] = [" - ", " | ", " — ", " – ", " · "];
+    let says_query = |subject: &str| {
+        // "the taj mahal": words that are never searched for don't count.
+        let words = subject
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty() && !crate::text::is_stopword(word));
+        words.clone().count() == terms.len()
+            && terms.clone().all(|forms| words.clone().any(|word| forms.contains(&word)))
     };
-    let subject = &title[..up_to(&[" - ", " | ", " — ", " – ", " · "], title)];
-    let unqualified = &subject[..up_to(&[" ("], subject)];
-    [subject, unqualified].iter().any(|subject| {
-        let words = subject.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
-        words.clone().count() == terms.len() && words.clone().all(|word| terms.clone().any(|term| term == word))
+    // Up to each separator in turn: "array - javascript | mdn" is about
+    // "javascript arrays".
+    let ends = SEPARATORS.iter().flat_map(|s| title.match_indices(s)).map(|(at, _)| at);
+    ends.chain([title.len()]).any(|end| {
+        let subject = &title[..end];
+        says_query(subject) || subject.find(" (").is_some_and(|bracket| says_query(&subject[..bracket]))
     })
+}
+
+/// Less than this much of the query's weight, and a page is about something
+/// else.
+const MIN_COVERAGE: f32 = 0.35;
+
+/// Words in the address of pages that every site has and that hardly anyone
+/// searches for.
+const BOILERPLATE: &[&str] = &[
+    "accessibility", "bugs", "colophon", "contact", "cookie", "cookies", "copyright", "disclaimer",
+    "imprint", "legal", "license", "login", "privacy", "signin", "signup", "sitemap", "terms",
+];
+const BOILERPLATE_FACTOR: f32 = 0.3;
+
+/// Whether the last part of an address says it is such a page. Encyclopedia
+/// articles are about these subjects instead.
+fn is_boilerplate(url: &str) -> bool {
+    let address = url.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let page = address.rsplit('/').next().unwrap_or_default();
+    let mut words = page.split(|c: char| !c.is_alphanumeric());
+    !address.contains("/wiki/")
+        && address.matches('/').count() > 2
+        && words.clone().count() <= 4
+        && words.any(|word| BOILERPLATE.contains(&word))
 }
 
 /// Whether the query asks for particular sites. Such a search is meant to
@@ -426,6 +465,8 @@ struct Ranked<'a> {
     /// the plain score is already comparable.
     normalized_score: Option<f32>,
     best_chunk_span: Option<(u32, u32)>,
+    title_is_query: bool,
+    missing: Vec<String>,
 }
 
 impl Ranked<'_> {
@@ -447,6 +488,8 @@ impl Ranked<'_> {
             source_kind: self.source_kind,
             normalized_score: self.normalized_score.unwrap_or(self.score()),
             best_chunk_span: self.best_chunk_span,
+            title_is_query: self.title_is_query,
+            missing: self.missing,
             explanation: self.explanation,
         }
     }
@@ -470,7 +513,13 @@ fn rank<'a>(
 ) -> Vec<Ranked<'a>> {
     struct Term<'t> {
         weight: f32,
-        finder: memchr::memmem::Finder<'t>,
+        finders: Vec<memchr::memmem::Finder<'t>>,
+    }
+
+    impl Term<'_> {
+        fn is_in(&self, text: &str) -> bool {
+            self.finders.iter().any(|finder| finder.find(text.as_bytes()).is_some())
+        }
     }
 
     let scorer = Scorer::new(index, config, now_unix, clicks);
@@ -479,9 +528,16 @@ fn rank<'a>(
         .iter()
         .map(|term| Term {
             weight: scorer.term_weight(term.document_frequency),
-            finder: memchr::memmem::Finder::new(term.text),
+            finders: term.forms.iter().map(|form| memchr::memmem::Finder::new(form)).collect(),
         })
         .collect();
+    // A word no document has is as telling as the rarest one that some do.
+    let optional_weight = |word: &OptionalWord| match word.slot {
+        Some(slot) => terms[slot as usize].weight,
+        None => scorer.term_weight(1),
+    };
+    let total_weight: f32 = evaluator.optional.iter().map(optional_weight).sum();
+    let wants_boilerplate = evaluator.terms.iter().any(|t| t.forms.iter().any(|f| BOILERPLATE.contains(f)));
     let query_vector = if config.vector_weight > 0.0 {
         crate::vector::query_vector(index, &crate::query::collect_terms(query))
             .map(|vector| vector.to_sparse())
@@ -514,6 +570,18 @@ fn rank<'a>(
         }
 
         let hits = matches.hits(m);
+        let mut missing = Vec::new();
+        let mut coverage = 1.0;
+        for word in &evaluator.optional {
+            if !hits.iter().any(|hit| Some(hit.term) == word.slot) {
+                missing.push(word.text.to_string());
+                coverage -= optional_weight(word) / total_weight;
+            }
+        }
+        // A page on towers is no answer to "eiffel tower".
+        if !missing.is_empty() && coverage < MIN_COVERAGE {
+            continue;
+        }
         let length_norm = scorer.length_norm(metadata.token_count);
         let mut bm25 = 0.0;
         let mut filename_match = !hits.is_empty();
@@ -522,21 +590,30 @@ fn rank<'a>(
         for hit in hits {
             let term = &terms[hit.term as usize];
             bm25 += scorer.term_score(term.weight, hit.frequency, length_norm);
-            filename_match = filename_match && term.finder.find(name.as_bytes()).is_some();
-            url_match = url_match || term.finder.find(path.as_bytes()).is_some();
+            filename_match = filename_match && term.is_in(name);
+            url_match = url_match || term.is_in(path);
         }
+        let title_is_query = missing.is_empty()
+            && filename_match
+            && title_is_query(name, evaluator.terms.iter().map(|term| term.forms.as_slice()));
         let Some(mut explanation) = scorer.score(&Candidate {
             doc_id,
             metadata,
             web,
             bm25,
-            title_is_query: filename_match && title_is_query(name, evaluator.terms.iter().map(|term| term.text)),
+            title_is_query,
             filename_match,
             exact_phrase_match: m.exact_phrase,
             url_match,
         }) else {
             continue;
         };
+        if !missing.is_empty() {
+            explanation.final_score *= coverage * coverage;
+        }
+        if web.is_some() && !wants_boilerplate && is_boilerplate(path) {
+            explanation.final_score *= BOILERPLATE_FACTOR;
+        }
         if mode == SearchMode::Both && web.is_none() {
             explanation.final_score *= config.local_boost;
         }
@@ -574,6 +651,8 @@ fn rank<'a>(
             explanation,
             normalized_score: None,
             best_chunk_span,
+            title_is_query,
+            missing,
         });
     }
     ranked
@@ -847,13 +926,65 @@ mod tests {
 
     #[test]
     fn title_is_query_ignores_site_names_and_word_order() {
-        let is = |title, terms: &[&'static str]| title_is_query(title, terms.iter().copied());
+        let is = |title, terms: &[&'static str]| {
+            let forms: Vec<[&str; 1]> = terms.iter().map(|term| [*term]).collect();
+            title_is_query(title, forms.iter().map(|forms| &forms[..]))
+        };
         assert!(is("language - wikipedia", &["language"]));
         assert!(is("rust (programming language) | docs", &["language", "programming", "rust"]));
         assert!(is("rust (programming language)", &["rust"]));
         assert!(!is("english language - wikipedia", &["language"]));
         assert!(!is("languages", &["language"]));
+        assert!(is("array - javascript | mdn", &["javascript", "array"]));
+        assert!(is("the taj mahal - site", &["taj", "mahal"]));
+        assert!(!is("wikipedia", &["language"]));
         assert!(!is("language", &["english", "language"]));
+    }
+
+    #[test]
+    fn plurals_and_questions_find_the_page_about_the_subject() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/vaccine", "Vaccine", "a vaccine trains the immune system to work");
+        index_web(&mut index, "https://b.org/malaria", "Malaria", "malaria vaccines and how they work, who made them");
+        for query in ["vaccines", "vaccine", "how do vaccines work"] {
+            let found = parse_and_search(&index, query, SearchMode::Web).results;
+            assert_eq!(found.len(), 2, "{query}");
+            assert_eq!(found[0].file_name, "Vaccine", "{query}");
+        }
+        assert_eq!(parse_and_search(&index, "\"vaccines\"", SearchMode::Web).total, 1);
+        assert_eq!(parse_and_search(&index, "work -vaccines", SearchMode::Web).total, 1);
+        assert_eq!(parse_and_search(&index, "how", SearchMode::Web).total, 1);
+    }
+
+    #[test]
+    fn partial_matches_rank_below_full_ones_and_say_what_is_missing() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/bell", "Bell", "bell invented the telephone");
+        index_web(&mut index, "https://b.org/telephone", "Telephone", "the telephone telephone telephone");
+        for i in 0..9 {
+            index_web(&mut index, &format!("https://c.org/{i}"), "Radio", "a radio is not a phone");
+        }
+        let ast = crate::query::parse("who invented the telephone").unwrap();
+        let mut config = crate::config::RankingConfig::default();
+        let find = |config: &crate::config::RankingConfig, ast: &QueryNode| {
+            let found = search(&index, ast, config, 0, 10, None, SearchMode::Web, None).results;
+            found.into_iter().map(|r| (r.file_name, r.missing)).collect::<Vec<_>>()
+        };
+        let bell = ("Bell".to_string(), Vec::new());
+        assert_eq!(find(&config, &ast), [bell.clone()]);
+        config.partial_matches = true;
+        assert_eq!(find(&config, &ast), [bell, ("Telephone".to_string(), vec!["invented".to_string()])]);
+        let filtered = crate::query::parse("invented telephone site:c.org").unwrap();
+        assert!(find(&config, &filtered).is_empty());
+    }
+
+    #[test]
+    fn recognizes_pages_every_site_has() {
+        assert!(is_boilerplate("https://docs.python.org/3/copyright.html"));
+        assert!(is_boilerplate("https://example.com/privacy-policy/"));
+        assert!(!is_boilerplate("https://en.wikipedia.org/wiki/Copyright"));
+        assert!(!is_boilerplate("https://example.com/terms-that-every-new-programmer-should-know"));
+        assert!(!is_boilerplate("https://legal.example.com/"));
     }
 
     #[test]

@@ -81,6 +81,8 @@ pub struct FetchResponse {
     pub etag: Option<String>,
     /// `Last-Modified` response header, if present.
     pub last_modified: Option<String>,
+    /// How many seconds the site asked to be left alone, from `Retry-After`.
+    pub retry_after: Option<u64>,
     /// The negotiated HTTP protocol version (`"HTTP/1.1"`, `"HTTP/2.0"`, ...).
     pub http_version: String,
     /// Response body decoded as UTF-8 (lossily, for mis-declared charsets).
@@ -245,6 +247,7 @@ impl HttpClient {
                     content_type: None,
                     etag: etag.map(|s| s.to_string()),
                     last_modified: last_modified.map(|s| s.to_string()),
+                    retry_after: None,
                     http_version: format!("{:?}", resp.version()),
                     body: String::new(),
                     bytes: Vec::new(),
@@ -278,6 +281,7 @@ impl HttpClient {
             .map(|s| s.to_lowercase());
         let etag = header_str(&resp, reqwest::header::ETAG);
         let last_modified = header_str(&resp, reqwest::header::LAST_MODIFIED);
+        let retry_after = header_str(&resp, reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse().ok());
         if let Some(max_bytes) = self.config.max_response_size_bytes {
             if resp.content_length().is_some_and(|length| length > max_bytes) {
                 return Err(NexusError::http(
@@ -314,6 +318,7 @@ impl HttpClient {
             content_type,
             etag,
             last_modified,
+            retry_after,
             http_version,
             body,
             bytes,

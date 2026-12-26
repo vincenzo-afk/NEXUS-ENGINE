@@ -2,12 +2,14 @@
 //! removal. Every document's content and every search query pass through
 //! the same pipeline so that indexing and querying stay consistent.
 
+mod forms;
 mod normalizer;
 mod stopwords;
 mod tokenizer;
 
+pub use forms::other_forms;
 pub use normalizer::normalize;
-pub use stopwords::is_stopword;
+pub use stopwords::{is_question_word, is_stopword};
 pub use tokenizer::{tokenize, words, Token};
 
 /// Returns `true` if `term` can never appear in the index: a stop word, or

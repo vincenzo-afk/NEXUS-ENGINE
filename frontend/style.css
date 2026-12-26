@@ -238,6 +238,10 @@ body:not(.has-results) .tabs-bar { display: none; }
 .site-menu button { padding: 2px 8px; border-radius: 6px; color: var(--muted); }
 .site-menu button:hover { background: var(--soft); color: var(--text); }
 .site-more { font-size: 1rem; line-height: 1; }
+.summary { margin-bottom: 26px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); }
+.summary h2 { margin-bottom: 6px; font-size: 1.35rem; }
+.summary-source { margin-top: 10px; color: var(--muted); font-size: .8125rem; }
+.result-missing { margin-top: 2px; color: var(--muted); font-size: .8125rem; }
 .related { margin: 8px 0 24px; }
 .related h2 { margin-bottom: 12px; font-size: 1.1rem; }
 .related-list { display: flex; flex-wrap: wrap; gap: 8px; }
