@@ -8,6 +8,8 @@
 
 [Documentation](#getting-started) · [HTTP API](#http-api) · [Report a bug](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=bug_report.md) · [Request a feature](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=feature_request.md)
 
+**Try it: <https://nexus-engine-sage.vercel.app>.** The hosted site searches about 900 curated pages; run Nexus yourself to search your own files and any site you crawl.
+
 ## Table of contents
 
 - [About](#about)

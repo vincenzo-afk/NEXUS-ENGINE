@@ -1,5 +1,7 @@
 # The hosted site
 
+Address: <https://nexus-engine-sage.vercel.app>
+
 `Dockerfile.vercel` builds a public Nexus that searches a curated set of web
 pages. Vercel builds and releases it on every push to `main`; other branches
 get a preview address.
