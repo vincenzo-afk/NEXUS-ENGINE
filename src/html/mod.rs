@@ -31,11 +31,12 @@ pub struct ExtractedContent {
     pub meta_description: String,
     /// `<h1>`-`<h6>` text, in document order.
     pub headings: Vec<String>,
-    /// Body paragraphs, list items, table rows and other blocks of text, in
-    /// document order, with script/style/nav/footer/ad chrome removed.
+    /// Body paragraphs, list items and other blocks of text, in document
+    /// order, with script/style/nav/footer/ad chrome removed.
     pub paragraphs: Vec<String>,
-    /// Blocks that are nothing but links, such as menus and "see also" lists.
-    pub link_lists: Vec<String>,
+    /// Text beside the main text: picture captions, tables, and blocks that
+    /// are nothing but links, such as "see also" lists.
+    pub asides: Vec<String>,
     /// `alt` text of every `<img>` with non-empty alt text.
     pub image_alt_texts: Vec<String>,
     /// Outbound `<a href="...">` links found anywhere in the document.
@@ -54,10 +55,10 @@ pub struct ExtractedContent {
 impl ExtractedContent {
     /// The full indexable text of the page, one block per line. This (not
     /// the raw HTML) is what gets tokenized and indexed. Running text comes
-    /// before headings and lists of links, because excerpts prefer what
+    /// before headings and asides, because excerpts prefer what
     /// comes first.
     pub fn indexable_text(&self) -> String {
-        let blocks = [&self.paragraphs, &self.headings, &self.link_lists, &self.image_alt_texts];
+        let blocks = [&self.paragraphs, &self.headings, &self.asides, &self.image_alt_texts];
         [&self.title, &self.meta_description]
             .into_iter()
             .chain(blocks.into_iter().flatten())
@@ -217,7 +218,7 @@ struct Block {
 }
 
 impl Block {
-    fn finish(&mut self, is_heading: bool, result: &mut ExtractedContent) {
+    fn finish(&mut self, is_heading: bool, is_aside: bool, result: &mut ExtractedContent) {
         let text = collapse_whitespace(&self.text);
         let only_links = self.linked * 10 >= self.text.trim().len() * 9;
         self.text.clear();
@@ -227,7 +228,7 @@ impl Block {
                 result.headings.push(text);
             }
         } else if text.split_whitespace().nth(2).is_some() {
-            let blocks = if only_links { &mut result.link_lists } else { &mut result.paragraphs };
+            let blocks = if is_aside || only_links { &mut result.asides } else { &mut result.paragraphs };
             if blocks.last() != Some(&text) {
                 blocks.push(text);
             }
@@ -240,7 +241,7 @@ impl Block {
 /// Walks the tree without recursion, as pages can nest arbitrarily deep.
 fn collect_text(document: &Html, result: &mut ExtractedContent) {
     let mut block = Block::default();
-    let (mut headings, mut links) = (0usize, 0usize);
+    let (mut headings, mut asides, mut links) = (0usize, 0usize, 0usize);
     let mut node = document.tree.root();
     loop {
         let mut skipped = false;
@@ -256,8 +257,9 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
                 if is_noise(element) {
                     skipped = true;
                 } else if BLOCK_TAGS.contains(&tag) {
-                    block.finish(headings > 0, result);
+                    block.finish(headings > 0, asides > 0, result);
                     headings += usize::from(is_heading(tag));
+                    asides += usize::from(is_aside(tag));
                 } else if matches!(tag, "br" | "td" | "th") {
                     block.text.push(' ');
                 } else if tag == "a" {
@@ -277,8 +279,9 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
             if let (false, Node::Element(element)) = (skipped, node.value()) {
                 let tag = element.name();
                 if BLOCK_TAGS.contains(&tag) {
-                    block.finish(headings > 0, result);
+                    block.finish(headings > 0, asides > 0, result);
                     headings -= usize::from(is_heading(tag));
+                    asides -= usize::from(is_aside(tag));
                 } else if tag == "a" {
                     links -= 1;
                 }
@@ -291,7 +294,7 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
             match node.parent() {
                 Some(parent) => node = parent,
                 None => {
-                    block.finish(false, result);
+                    block.finish(false, false, result);
                     return;
                 }
             }
@@ -301,6 +304,10 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
 
 fn is_heading(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn is_aside(tag: &str) -> bool {
+    matches!(tag, "figure" | "figcaption" | "table")
 }
 
 /// Whether an element, with everything in it, is chrome or invisible rather
@@ -447,9 +454,9 @@ mod tests {
         assert_eq!(content.headings, ["What it is"]);
         assert_eq!(
             content.paragraphs,
-            ["Language is a structured system of communication.", "Height 330 m", "Adds one to the end"]
+            ["Language is a structured system of communication.", "Adds one to the end"]
         );
-        assert_eq!(content.link_lists, ["Animal language and its study"]);
+        assert_eq!(content.asides, ["Animal language and its study", "Height 330 m"]);
     }
 
     #[test]
