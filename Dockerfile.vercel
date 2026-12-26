@@ -1,0 +1,28 @@
+# The publicly hosted site: see docs/hosting.md.
+
+FROM rust:1-slim-bookworm AS build
+WORKDIR /src
+# Dependencies first: this layer is reused until Cargo.toml or Cargo.lock change.
+COPY Cargo.toml Cargo.lock build.rs ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
+    && cargo build --release --locked --bin nexus \
+    && rm -r src target/release/deps/*nexus* target/release/.fingerprint/nexus-*
+COPY src src
+COPY frontend frontend
+RUN cargo build --release --locked --bin nexus
+
+# Containers keep nothing between requests, so the index is part of the image.
+FROM debian:bookworm-slim AS index
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
+COPY hosted /hosted
+RUN mkdir /data && sh /hosted/build-index.sh /hosted /data
+
+FROM debian:bookworm-slim
+COPY --from=index /usr/local/bin/nexus /usr/local/bin/nexus
+COPY --from=index /data /data
+COPY hosted/nexus.toml /hosted/nexus.toml
+USER nobody
+EXPOSE 80
+# Vercel replaces X-Forwarded-For itself, so visitors cannot forge it.
+CMD ["nexus", "serve", "--config", "/hosted/nexus.toml", "--public", "--client-ip-header", "x-forwarded-for", "--bind", "0.0.0.0:80"]

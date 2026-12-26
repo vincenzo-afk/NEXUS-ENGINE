@@ -71,6 +71,10 @@ pub struct CrawlQueue {
     /// Unix-epoch millis of the last fetch per domain, for rate limiting.
     #[serde(skip)]
     last_fetch_millis: HashMap<String, u128>,
+    /// Domains that get no more fetches in this run. Their URLs stay queued
+    /// for the next one.
+    #[serde(skip)]
+    paused: HashSet<String>,
     /// Per-domain minimum interval between fetches, in milliseconds.
     /// Populated from `robots.txt`'s `Crawl-delay` or a global default.
     pub domain_delay_millis: HashMap<String, u64>,
@@ -85,6 +89,7 @@ impl CrawlQueue {
             heap: BinaryHeap::new(),
             seen: HashSet::new(),
             last_fetch_millis: HashMap::new(),
+            paused: HashSet::new(),
             domain_delay_millis: HashMap::new(),
             default_delay_millis,
         }
@@ -131,17 +136,7 @@ impl CrawlQueue {
         let mut ready = None;
 
         while let Some(entry) = self.heap.pop() {
-            let delay = self
-                .domain_delay_millis
-                .get(&entry.domain)
-                .copied()
-                .unwrap_or(self.default_delay_millis);
-            let last = self
-                .last_fetch_millis
-                .get(&entry.domain)
-                .copied()
-                .unwrap_or(0);
-            if now.saturating_sub(last) >= delay as u128 {
+            if self.cooldown(&entry.domain, now) == Some(0) {
                 ready = Some(entry);
                 break;
             } else {
@@ -161,6 +156,42 @@ impl CrawlQueue {
             );
         }
         ready
+    }
+
+    /// Milliseconds until `domain` may be fetched from again, or `None` if
+    /// it is paused.
+    fn cooldown(&self, domain: &str, now: u128) -> Option<u64> {
+        if self.paused.contains(domain) {
+            return None;
+        }
+        let delay = self.domain_delay_millis.get(domain).copied().unwrap_or(self.default_delay_millis);
+        let last = self.last_fetch_millis.get(domain).copied().unwrap_or(0);
+        Some((last + u128::from(delay)).saturating_sub(now) as u64)
+    }
+
+    /// How long until [`CrawlQueue::pop_ready`] has something to offer, or
+    /// `None` if nothing more can be fetched in this run.
+    pub fn millis_until_ready(&self) -> Option<u64> {
+        let now = now_millis();
+        self.heap.iter().filter_map(|entry| self.cooldown(&entry.domain, now)).min()
+    }
+
+    /// Reports that a popped entry was not requested after all, so its
+    /// domain need not rest.
+    pub fn not_fetched(&mut self, entry: &QueueEntry) {
+        self.last_fetch_millis.remove(&entry.domain);
+    }
+
+    /// Puts a popped entry back and offers nothing more from its domain in
+    /// this run.
+    pub fn pause_domain(&mut self, entry: QueueEntry) {
+        self.paused.insert(entry.domain.clone());
+        self.heap.push(entry);
+    }
+
+    /// Number of queued URLs whose domain is paused.
+    pub fn paused_len(&self) -> usize {
+        self.heap.iter().filter(|entry| self.paused.contains(&entry.domain)).count()
     }
 
     /// `true` if there is nothing left to (eventually) fetch.
@@ -251,6 +282,28 @@ fn now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_how_long_to_wait_and_skips_paused_domains() {
+        let mut queue = CrawlQueue::new(60_000);
+        for (url, domain) in [("a1", "a"), ("a2", "a"), ("b1", "b")] {
+            queue.push(url.to_string(), domain.to_string(), 0, 0);
+        }
+        assert_eq!(queue.millis_until_ready(), Some(0));
+        let first = queue.pop_ready().unwrap();
+        let second = queue.pop_ready().unwrap();
+        assert_ne!(first.domain, second.domain);
+        assert!(queue.pop_ready().is_none());
+        assert!(queue.millis_until_ready().unwrap() > 50_000);
+
+        let a = if first.domain == "a" { first } else { second };
+        queue.not_fetched(&a);
+        assert_eq!(queue.millis_until_ready(), Some(0));
+        queue.pause_domain(a);
+        assert!(queue.pop_ready().is_none());
+        assert_eq!(queue.millis_until_ready(), None);
+        assert_eq!((queue.paused_len(), queue.len()), (2, 2));
+    }
 
     #[test]
     fn dedups_pushed_urls() {

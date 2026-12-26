@@ -118,7 +118,9 @@ pub fn run(command: Commands, config_path: &Path) -> Result<()> {
         Commands::SearchEncrypted { index_path, passphrase, terms } => {
             cmd_search_encrypted(&index_path, &passphrase, &terms)
         }
-        Commands::Serve { bind } => cmd_serve(&config, &bind),
+        Commands::Serve { bind, public, client_ip_header } => {
+            cmd_serve(&config, &bind, crate::api::ServeOptions { public, client_ip_header })
+        }
         Commands::Ask { query, mode, rerank } => cmd_ask(&config, &query, &mode, rerank),
         Commands::ServeWs { bind } => cmd_serve_ws(&config, &bind),
         Commands::Tor {
@@ -1269,10 +1271,10 @@ fn format_unix(timestamp: i64) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn cmd_serve(config: &Config, bind: &str) -> Result<()> {
+fn cmd_serve(config: &Config, bind: &str, options: crate::api::ServeOptions) -> Result<()> {
     info!("starting HTTP server on {}", bind);
     let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
-    crate::api::serve(bind, config, rate_limiter)
+    crate::api::serve(bind, config, rate_limiter, options)
 }
 
 fn cmd_ask(config: &Config, query_str: &str, mode_str: &str, use_rerank: bool) -> Result<()> {

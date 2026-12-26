@@ -4,6 +4,14 @@
   const PAGE_SIZE = 10;
   const HISTORY_KEY = 'nexus_search_history';
   const SAVED_KEY = 'nexus_saved_searches';
+  const SITES_KEY = 'nexus_sites';
+  const GROUPS_KEY = 'nexus_site_groups';
+  const GROUPS = [
+    { name: 'Programming', sites: 'doc.rust-lang.org, docs.rs, rust-lang.org, developer.mozilla.org, docs.python.org, go.dev, kernel.org, github.com' },
+    { name: 'Reference', sites: 'wikipedia.org, wiktionary.org, britannica.com, gutenberg.org' },
+    { name: 'Science and health', sites: 'nasa.gov, noaa.gov, usgs.gov, cdc.gov, nih.gov, who.int, cern.ch' },
+    { name: 'Standards', sites: 'rfc-editor.org, ietf.org, w3.org, iana.org, unicode.org' },
+  ];
   const MODES = { web: 'Search the web', local: 'Search your files', tor: 'Search onion pages' };
   const ELSEWHERE = [
     ['DuckDuckGo', 'https://duckduckgo.com/?q='],
@@ -112,6 +120,7 @@
     $('filter-site').value = params.get('site') || '';
     $('filter-filetype').value = params.get('filetype') || '';
     $('filter-date').value = params.get('date') || '';
+    showGroups();
     showMode(params.get('m') || 'web');
     showClearButton();
     if (query) search({ page: parseInt(params.get('p'), 10) || 1, record: false });
@@ -162,6 +171,12 @@
     const params = new URLSearchParams({ q: query, n: PAGE_SIZE, mode: state.mode });
     if (page > 1) params.set('p', page);
     for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
+    if (state.mode !== 'local') {
+      for (const choice of ['prefer', 'block']) {
+        const sites = sitesWith(choice);
+        if (sites.length) params.set(choice, sites.join(','));
+      }
+    }
     const url = '/search?' + params;
 
     // "!g cats" goes to another site. The server knows the full list; it
@@ -236,6 +251,161 @@
     $('export-csv-btn').hidden = $('export-json-btn').hidden = !state.results.length;
     renderPages();
     if (!state.results.length && !answer) renderEmpty();
+
+    $('correction').hidden = !data.did_you_mean;
+    $('correction-btn').textContent = data.did_you_mean || '';
+    const related = data.related || [];
+    $('related').hidden = !related.length;
+    $('related-list').replaceChildren(...related.map((query) => {
+      const link = make('a', '', query);
+      link.href = '/#' + new URLSearchParams({ q: query, ...(state.mode === 'web' ? {} : { m: state.mode }) });
+      return link;
+    }));
+    $('ai-answer').hidden = !(state.health && state.health.ai_configured && state.results.length && state.page === 1);
+    $('ai-text').replaceChildren();
+    $('ai-ask').hidden = false;
+    $('ai-ask').disabled = false;
+  }
+
+  // Runs only when asked for: it sends the question to the AI service the
+  // owner of this server configured.
+  function askAi() {
+    const query = state.query;
+    $('ai-ask').disabled = true;
+    $('ai-text').textContent = 'Reading the pages…';
+    fetch('/ask?' + new URLSearchParams({ q: query, mode: state.mode }))
+      .then((res) => res.json().then((data) => { if (!res.ok) throw new Error(data.error); return data; }))
+      .then((data) => {
+        if (query !== state.query) return;
+        $('ai-ask').hidden = true;
+        const sources = make('ol');
+        for (const source of (data.sources || []).filter((s) => s.cited)) {
+          const link = make('a', '', source.title);
+          link.href = safeUrl(source.url);
+          link.rel = 'noopener noreferrer';
+          const row = make('li');
+          row.value = source.id;
+          row.append(link);
+          sources.append(row);
+        }
+        $('ai-text').replaceChildren(make('p', '', data.answer || 'These pages do not answer that.'), sources);
+      })
+      .catch((error) => {
+        if (query !== state.query) return;
+        $('ai-ask').disabled = false;
+        $('ai-text').textContent = 'No answer: ' + error.message;
+      });
+  }
+
+  /* ---------- Preferred and blocked sites (kept in this browser only) ---------- */
+  const sitesWith = (choice) => Object.entries(load(SITES_KEY, {})).filter(([, c]) => c === choice).map(([site]) => site);
+
+  function chooseSite(site, choice) {
+    const sites = load(SITES_KEY, {});
+    if (choice) sites[site] = choice;
+    else delete sites[site];
+    store(SITES_KEY, sites);
+  }
+
+  function renderMySites() {
+    const sites = Object.entries(load(SITES_KEY, {})).sort();
+    $('my-sites-list').replaceChildren(...sites.map(([site, choice]) => {
+      const row = make('li');
+      const remove = make('button', 'menu-remove', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove ' + site);
+      remove.addEventListener('click', () => { chooseSite(site, null); renderMySites(); });
+      row.append(make('span', 'menu-item', site + (choice === 'block' ? ' (blocked)' : ' (preferred)')), remove);
+      return row;
+    }));
+    if (!sites.length) $('my-sites-list').append(make('li', 'menu-empty', 'None yet. Use the ⋯ button next to a result.'));
+  }
+
+  function siteMenu(site) {
+    const box = make('span', 'site-menu');
+    const more = make('button', 'site-more', '⋯');
+    more.type = 'button';
+    more.setAttribute('aria-label', 'Options for ' + site);
+    more.setAttribute('aria-expanded', 'false');
+    const choices = make('span', 'site-choices');
+    choices.hidden = true;
+    const current = load(SITES_KEY, {})[site];
+    const add = (label, run) => {
+      const button = make('button', '', label);
+      button.type = 'button';
+      button.addEventListener('click', run);
+      choices.append(button);
+    };
+    const set = (choice) => () => { chooseSite(site, choice); search({ page: state.page, record: false }); };
+    add('Only this site', () => { $('filter-site').value = site; showGroups(); search({ record: false }); });
+    if (current === 'prefer') add('Stop preferring', set(null));
+    else add('Prefer site', set('prefer'));
+    add('Block site', set('block'));
+    more.addEventListener('click', () => {
+      choices.hidden = !choices.hidden;
+      more.setAttribute('aria-expanded', String(!choices.hidden));
+    });
+    box.append(more, choices);
+    return box;
+  }
+
+  /* ---------- Site groups ---------- */
+  function showGroups() {
+    const own = load(GROUPS_KEY, []);
+    const sites = $('filter-site').value.trim();
+    const all = [...GROUPS, ...own];
+    $('filter-group').replaceChildren(new Option('All sites', ''), ...all.map((group) => new Option(group.name, group.sites)));
+    const match = all.find((group) => group.sites === sites);
+    $('filter-group').value = match ? sites : '';
+    $('group-save').hidden = !sites || Boolean(match);
+    $('group-delete').hidden = !own.includes(match);
+  }
+
+  function saveGroup() {
+    const sites = $('filter-site').value.trim();
+    const name = (prompt('Name for this group of sites') || '').trim();
+    if (!name) return;
+    store(GROUPS_KEY, [...load(GROUPS_KEY, []).filter((group) => group.name !== name), { name, sites }]);
+    showGroups();
+  }
+
+  /* ---------- Updates ---------- */
+  const pageBuild = document.querySelector('meta[name="nexus-build"]').content;
+  let updateAction = null;
+
+  function showUpdateBar(text, label, run) {
+    $('update-text').textContent = text;
+    $('update-action').textContent = label;
+    updateAction = run;
+    $('update-bar').hidden = false;
+  }
+
+  function checkForUpdate() {
+    return fetch('/version', { cache: 'no-store' }).then((res) => (res.ok ? res.json() : null)).then((server) => {
+      if (!server) return;
+      if (server.build !== pageBuild) {
+        // Never reload on its own: that could throw away what is being typed.
+        showUpdateBar('A new version of Nexus is ready.', 'Update', () => location.reload());
+        return;
+      }
+      const last = load('nexus_version', null);
+      store('nexus_version', server.version);
+      if (last && last !== server.version) {
+        showUpdateBar('Nexus was updated to ' + server.version + '.', "What's new", showWhatsNew);
+      }
+    }).catch(() => {});
+  }
+
+  function showWhatsNew() {
+    fetch('/whats-new.json').then((res) => res.json()).then((releases) => {
+      $('whats-new-list').replaceChildren(...releases.flatMap((release) => {
+        const changes = make('ul');
+        changes.append(...release.changes.map((change) => make('li', '', change)));
+        return [make('h3', '', 'Version ' + release.version + ', ' + release.date), changes];
+      }));
+      $('whats-new').hidden = false;
+      $('whats-new-close').focus();
+    }).catch(() => {});
   }
 
   function renderResult(result, index) {
@@ -286,6 +456,7 @@
       cached.target = '_blank';
       cached.rel = 'noopener noreferrer';
       extra.append(cached);
+      if (result.domain) extra.append(siteMenu(result.domain.replace(/^www\./, '')));
     } else {
       extra.textContent = [result.size, result.date].filter(Boolean).join(' · ');
     }
@@ -503,6 +674,7 @@
     $('filter-site').value = saved.site || '';
     $('filter-filetype').value = saved.filetype || '';
     $('filter-date').value = saved.date || '';
+    showGroups();
     showClearButton();
     search();
   });
@@ -597,7 +769,7 @@
       toggleShortcuts(true);
     } else if (event.key === 'Escape') {
       toggleShortcuts(false);
-      $('onion-confirm-modal').hidden = true;
+      for (const id of ['onion-confirm-modal', 'whats-new', 'my-sites']) $(id).hidden = true;
       closeMenus();
     }
   });
@@ -658,10 +830,32 @@
     $('filter-toggle').setAttribute('aria-expanded', String(show));
   });
   for (const id of ['filter-site', 'filter-filetype', 'filter-date']) {
-    $(id).addEventListener('change', () => search({ record: false }));
+    $(id).addEventListener('change', () => { showGroups(); search({ record: false }); });
   }
+  $('filter-group').addEventListener('change', () => {
+    $('filter-site').value = $('filter-group').value;
+    showGroups();
+    search({ record: false });
+  });
+  $('group-save').addEventListener('click', saveGroup);
+  $('group-delete').addEventListener('click', () => {
+    store(GROUPS_KEY, load(GROUPS_KEY, []).filter((group) => group.sites !== $('filter-site').value.trim()));
+    showGroups();
+  });
+  $('my-sites-open').addEventListener('click', () => { renderMySites(); $('my-sites').hidden = false; $('my-sites-close').focus(); });
+  $('my-sites-close').addEventListener('click', () => { $('my-sites').hidden = true; search({ record: false }); });
+  $('correction-btn').addEventListener('click', () => {
+    input.value = $('correction-btn').textContent;
+    search();
+  });
+  $('ai-ask').addEventListener('click', askAi);
+  $('whats-new-open').addEventListener('click', showWhatsNew);
+  $('whats-new-close').addEventListener('click', () => { $('whats-new').hidden = true; });
+  $('update-action').addEventListener('click', () => { $('update-bar').hidden = true; updateAction(); });
+  $('update-close').addEventListener('click', () => { $('update-bar').hidden = true; });
   $('filter-reset').addEventListener('click', () => {
     $('filter-site').value = $('filter-filetype').value = $('filter-date').value = '';
+    showGroups();
     search({ record: false });
   });
   $('export-csv-btn').addEventListener('click', exportCsv);
@@ -682,6 +876,12 @@
   else { readAddress(); loadHealth(); }
   // On a phone, focusing would open the keyboard over the page.
   if (!isTouch() && !location.hash) input.focus();
+
+  // Look for a new version now, whenever the page is returned to, and now
+  // and then while it stays open.
+  checkForUpdate();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+  setInterval(() => { if (!document.hidden) checkForUpdate(); }, 30 * 60 * 1000);
 
   if ('serviceWorker' in navigator) {
     // Only possible over HTTPS or on localhost; everything else works without.

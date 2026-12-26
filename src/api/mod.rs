@@ -188,6 +188,12 @@ struct ApiResponse {
     /// present.
     #[serde(skip_serializing_if = "Option::is_none")]
     instant_answer: Option<InstantAnswerJson>,
+    /// The query with misspelled words corrected, if any were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    did_you_mean: Option<String>,
+    /// Narrower searches suggested by what the best results are about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    related: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,11 +205,7 @@ struct InstantAnswerJson {
 
 impl From<&crate::answers::InstantAnswer> for InstantAnswerJson {
     fn from(a: &crate::answers::InstantAnswer) -> Self {
-        let kind = match a {
-            crate::answers::InstantAnswer::Calculation { .. } => "calculation",
-            crate::answers::InstantAnswer::UnitConversion { .. } => "unit_conversion",
-        };
-        InstantAnswerJson { display: a.to_string(), kind }
+        InstantAnswerJson { display: a.to_string(), kind: a.kind() }
     }
 }
 
@@ -325,13 +327,105 @@ fn filetype_filter(value: &str) -> Option<QueryNode> {
     }
 }
 
-/// Returns the unspoofable client identity used by the per-client rate
-/// limiter. A directly bound NEXUS server has no configured trusted proxy,
-/// so request-supplied forwarding headers must never influence this key.
-fn rate_limit_client_key(remote_addr: Option<&std::net::SocketAddr>) -> String {
-    remote_addr
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+/// The sites in a comma-separated parameter (`"docs.rs, www.w3.org"`).
+/// Pasted addresses work as well as bare names.
+fn site_list(value: Option<&String>) -> Vec<String> {
+    /// Far more than anyone types, few enough to check for every page.
+    const MAX_SITES: usize = 200;
+    value
+        .map_or("", String::as_str)
+        .split(',')
+        .filter_map(|site| {
+            let site = site.trim().to_lowercase();
+            let site = site.split_once("://").map_or(site.as_str(), |(_, rest)| rest);
+            let site = site.split(['/', ':']).next().unwrap_or_default();
+            let site = site.strip_prefix("www.").unwrap_or(site).trim_matches('.');
+            (!site.is_empty()).then(|| site.to_string())
+        })
+        .take(MAX_SITES)
+        .collect()
+}
+
+fn any_of_sites(sites: Vec<String>) -> Option<QueryNode> {
+    (!sites.is_empty()).then(|| QueryNode::Or(sites.into_iter().map(QueryNode::FilterSite).collect()))
+}
+
+/// Suggests narrowing the search by words that several of the best results,
+/// but not the query, have in their title or excerpt.
+fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
+    const MAX_RELATED: usize = 6;
+    if results.len() < 3 || query.contains(['"', ':', '(', '*', '~']) {
+        return Vec::new();
+    }
+    let query_words: HashSet<String> = crate::text::words(query).map(|(_, word)| crate::text::normalize(word)).collect();
+    // Word -> (weight, number of results, first seen)
+    let mut counts: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    for result in results {
+        let domain = result.domain.as_deref().unwrap_or_default();
+        let mut seen = HashSet::new();
+        for (text, weight) in [(&result.title, 3), (&result.snippet, 1)] {
+            for (_, word) in crate::text::words(text) {
+                let word = crate::text::normalize(word);
+                let useful = word.chars().count() >= 4
+                    && word.chars().all(char::is_alphabetic)
+                    && !crate::text::is_stopword(&word)
+                    && !domain.contains(&word)
+                    // "rust" and "rusts" would find the same pages.
+                    && !query_words.iter().any(|q| q.starts_with(&word) || word.starts_with(q.as_str()));
+                if useful && seen.insert(word.clone()) {
+                    let order = counts.len();
+                    let count = counts.entry(word).or_insert((0, 0, order));
+                    count.0 += weight;
+                    count.1 += 1;
+                }
+            }
+        }
+    }
+    let mut words: Vec<_> = counts.into_iter().filter(|(_, (_, pages, _))| *pages >= 2).collect();
+    words.sort_by_key(|(_, (weight, _, order))| (std::cmp::Reverse(*weight), *order));
+    words
+        .into_iter()
+        .take(MAX_RELATED)
+        .map(|(word, _)| format!("{} {word}", query.trim()))
+        .collect()
+}
+
+/// How a server is reachable, and what it may therefore show.
+#[derive(Debug, Clone, Default)]
+pub struct ServeOptions {
+    /// Serving strangers: only crawled web pages, never local files, onion
+    /// pages, metrics or anything that acts on this machine.
+    pub public: bool,
+    /// Header in which the proxy in front of this server reports the
+    /// visitor's address. Only safe if every request comes through a proxy
+    /// that sets it, which is why it has to be asked for.
+    pub client_ip_header: Option<String>,
+}
+
+impl ServeOptions {
+    fn hides(&self, path: &str) -> bool {
+        self.public && (matches!(path, "/metrics" | "/open") || path.starts_with("/view/"))
+    }
+
+    fn params(&self, query: &str) -> HashMap<String, String> {
+        let mut params = parse_query_string(query);
+        if self.public {
+            params.insert("mode".to_string(), "web".to_string());
+        }
+        params
+    }
+}
+
+/// Returns the client identity used by the per-client rate limiter: the
+/// connection's own address, unless the operator named a proxy header.
+/// Forwarding headers are otherwise ignored, as anyone can send them.
+fn rate_limit_client_key(remote_addr: Option<&std::net::SocketAddr>, forwarded: Option<&str>) -> String {
+    forwarded
+        // The last address is the one the proxy itself saw.
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|address| address.trim().parse::<std::net::IpAddr>().ok())
+        .or_else(|| remote_addr.map(|addr| addr.ip()))
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string())
 }
 
 /// Type-ahead suggestions for each search mode, built when first needed.
@@ -455,7 +549,8 @@ impl LiveIndex {
 /// Starts the search API server on `bind` (e.g. `"127.0.0.1:8080"`),
 /// serving from the index and configuration currently on disk. Blocks the
 /// current thread forever (or until the process is killed).
-pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Result<()> {
+pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, options: ServeOptions) -> Result<()> {
+    let options = Arc::new(options);
     let live = Arc::new(LiveIndex::open(config.index_path.clone())?);
     LiveIndex::follow(Arc::clone(&live));
     let content_cache = Arc::new(ContentCache::new(config.content_cache_dir.clone()));
@@ -504,6 +599,7 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Res
         let personalization_cache = Arc::clone(&personalization_cache);
         let config = Arc::clone(&config);
         let f_dir = frontend_dir.clone();
+        let options = Arc::clone(&options);
         std::thread::spawn(move || {
             handle_request(
                 request,
@@ -518,6 +614,7 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Res
                 &personalization_cache,
                 &config,
                 f_dir,
+                &options,
             );
         });
     }
@@ -538,10 +635,12 @@ fn handle_request(
     personalization_cache: &PersonalizationCache,
     config: &Config,
     frontend_dir: Option<PathBuf>,
+    options: &ServeOptions,
 ) {
     metrics.counter("http_requests_total").inc();
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let path = if options.hides(path) { "/hidden" } else { path };
     debug!("request: {} {}", request.method(), url);
     // `None` for an absent or disallowed Origin, in which case no CORS
     // headers may be sent.
@@ -588,7 +687,7 @@ fn handle_request(
         return;
     }
 
-    if request.method() != &Method::Get {
+    if !matches!(request.method(), Method::Get | Method::Head) {
         let body = serde_json::to_string(&ApiError {
             error: "only GET is supported".to_string(),
         })
@@ -618,7 +717,10 @@ fn handle_request(
         return;
     }
 
-    let client_ip = rate_limit_client_key(request.remote_addr());
+    let client_ip = rate_limit_client_key(
+        request.remote_addr(),
+        options.client_ip_header.as_deref().and_then(|name| header_value(&request, name)),
+    );
 
     match path {
         "/metrics" => {
@@ -634,7 +736,7 @@ fn handle_request(
         "/health" => {
             let body = serde_json::json!({
                 "status": "ok",
-                "documents": index.document_count(),
+                "documents": if options.public { index.web.len() } else { index.document_count() },
                 "web_pages": index.web.len(),
                 // Whether a Tor SOCKS5 proxy is configured (config.toml's
                 // [tor] enabled = true), not a live reachability probe —
@@ -643,7 +745,8 @@ fn handle_request(
                 // expensive for something the frontend polls on every
                 // switch into Tor mode. `nexus tor --check` does the full
                 // live check when you actually want it.
-                "tor_configured": config.tor.enabled,
+                "tor_configured": config.tor.enabled && !options.public,
+                "ai_configured": config.ai.enabled && !config.ai.api_key.is_empty(),
             })
             .to_string();
             let mut response = Response::from_string(body).with_header(json_header);
@@ -652,7 +755,26 @@ fn handle_request(
             }
             let _ = request.respond(response);
         }
+        "/version" => {
+            // Lets an open page notice that a newer one has been released.
+            let body = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "build": assets::build_id(),
+            })
+            .to_string();
+            let mut response = Response::from_string(body)
+                .with_header(json_header)
+                .with_header(static_header("Cache-Control", "no-store"));
+            if send_cors {
+                response = response.with_header(cors_header);
+            }
+            let _ = request.respond(response);
+        }
         "/opensearch.xml" => {
+            let scheme = match header_value(&request, "X-Forwarded-Proto") {
+                Some("https") => "https",
+                _ => "http",
+            };
             let bind = request
                 .headers()
                 .iter()
@@ -660,7 +782,7 @@ fn handle_request(
                     let field_str = h.field.as_str().as_str();
                     field_str.eq_ignore_ascii_case("Host")
                 })
-                .and_then(|h| Some(format!("http://{}", h.value.as_str())))
+                .and_then(|h| Some(format!("{scheme}://{}", h.value.as_str())))
                 .unwrap_or_else(|| "http://localhost:8080".to_string());
             let xml = opensearch::generate_opensearch_xml(&bind);
             let mut response = Response::from_string(xml).with_header(xml_header);
@@ -670,7 +792,7 @@ fn handle_request(
             let _ = request.respond(response);
         }
         "/suggest" => {
-            let params = parse_query_string(query);
+            let params = options.params(query);
             let prefix = params.get("prefix").cloned().unwrap_or_default();
             let limit: usize = params
                 .get("limit")
@@ -710,9 +832,9 @@ fn handle_request(
                 return;
             }
 
-            let params = parse_query_string(query);
+            let params = options.params(query);
             let q = params.get("q").cloned().unwrap_or_default();
-            info!("search query: '{}'", q);
+            debug!("search query: '{}'", q);
             if q.trim().is_empty() {
                 let body = serde_json::to_string(&ApiError {
                     error: "missing required query parameter 'q'".to_string(),
@@ -857,7 +979,15 @@ fn handle_request(
                 &params,
             );
             let mut http_response = match response {
-                Ok(body) => {
+                Ok(mut body) => {
+                    if offset == 0 {
+                        let mode = params
+                            .get("mode")
+                            .map(|mode| search::SearchMode::from_query_param(mode))
+                            .unwrap_or_default();
+                        body.did_you_mean = suggesters.for_mode(index, mode).correct(&q);
+                        body.related = related_searches(&q, &body.results);
+                    }
                     let serialized = serde_json::to_string(&body).unwrap_or_default();
                     result_cache.put(cache_key, Arc::new(serialized.clone()));
                     Response::from_string(serialized)
@@ -891,7 +1021,7 @@ fn handle_request(
                 return;
             }
 
-            let params = parse_query_string(query);
+            let params = options.params(query);
             let q = params.get("q").cloned().unwrap_or_default();
             if q.trim().is_empty() {
                 let body = serde_json::to_string(&ApiError {
@@ -951,11 +1081,11 @@ fn handle_request(
         }
         "/view" => {
             // The text Nexus stored when it crawled a page.
-            let params = parse_query_string(query);
+            let params = options.params(query);
             let cached = params
                 .get("url")
                 .and_then(|url| index.store.id_for_path(std::path::Path::new(url)))
-                .filter(|id| index.web.get(*id).is_some())
+                .filter(|id| index.web.get(*id).is_some_and(|page| !options.public || !page.is_onion()))
                 .and_then(|id| content_cache.load(id).ok());
             let mut response = match cached {
                 Some(text) => Response::from_string(text),
@@ -984,7 +1114,7 @@ fn handle_request(
                 let _ = request.respond(response);
                 return;
             }
-            let params = parse_query_string(query);
+            let params = options.params(query);
             let requested = params.get("path").cloned().unwrap_or_default();
             if requested.is_empty() {
                 let body = serde_json::to_string(&ApiError {
@@ -1059,7 +1189,7 @@ fn handle_request(
         }
         _ => {
             let body = serde_json::to_string(&ApiError {
-                error: format!("not found: {path}"),
+                error: format!("not found: {}", url.split('?').next().unwrap_or_default()),
             })
             .unwrap_or_default();
             let mut response = Response::from_string(body)
@@ -1104,11 +1234,11 @@ fn run_search(
     if let Some(filetype) = params.get("filetype") {
         filter_nodes.extend(filetype_filter(filetype));
     }
-    if let Some(site) = params.get("site") {
-        if !site.is_empty() {
-            filter_nodes.push(QueryNode::FilterSite(site.to_lowercase()));
-        }
-    }
+    filter_nodes.extend(any_of_sites(site_list(params.get("site"))));
+    filter_nodes.extend(any_of_sites(site_list(params.get("block"))).map(|sites| QueryNode::Not(Box::new(sites))));
+    let mut ranking = ranking.clone();
+    ranking.preferred_domains = site_list(params.get("prefer"));
+    let ranking = &ranking;
     if let Some(date) = params.get("date") {
         if !date.is_empty() {
             let threshold_seconds = match date.as_str() {
@@ -1262,6 +1392,8 @@ fn run_search(
         has_more,
         ai_reranked,
         instant_answer: crate::answers::try_answer(query_str).as_ref().map(InstantAnswerJson::from),
+        did_you_mean: None,
+        related: Vec::new(),
     })
 }
 
@@ -1770,9 +1902,95 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_identity_uses_peer_address_not_forwarding_headers() {
+    fn rate_limit_identity_is_the_peer_unless_a_proxy_header_is_configured() {
         let peer: std::net::SocketAddr = "192.0.2.9:44321".parse().unwrap();
-        assert_eq!(rate_limit_client_key(Some(&peer)), "192.0.2.9");
-        assert_eq!(rate_limit_client_key(None), "unknown");
+        assert_eq!(rate_limit_client_key(Some(&peer), None), "192.0.2.9");
+        assert_eq!(rate_limit_client_key(None, None), "unknown");
+        assert_eq!(rate_limit_client_key(Some(&peer), Some("1.2.3.4, 198.51.100.7")), "198.51.100.7");
+        assert_eq!(rate_limit_client_key(Some(&peer), Some("not an address")), "192.0.2.9");
+    }
+
+    #[test]
+    fn public_servers_hide_local_files_and_machine_access() {
+        let public = ServeOptions { public: true, client_ip_header: None };
+        let private = ServeOptions::default();
+        for path in ["/open", "/metrics", "/view/C%3A%5Cnotes.txt"] {
+            assert!(public.hides(path) && !private.hides(path), "{path}");
+        }
+        for path in ["/", "/search", "/suggest", "/view", "/health"] {
+            assert!(!public.hides(path), "{path}");
+        }
+        assert_eq!(public.params("q=a&mode=local")["mode"], "web");
+        assert_eq!(private.params("q=a&mode=local")["mode"], "local");
+    }
+
+    #[test]
+    fn one_site_does_not_fill_the_first_page() {
+        let mut index = Index::new();
+        for page in 0..8 {
+            let url = format!("https://www{page}.big.example/{page}");
+            index_web_document(&mut index, &url, "Language", "language language language guide");
+        }
+        for host in ["one.example", "two.example", "three.example"] {
+            index_web_document(&mut index, &format!("https://{host}/"), "Language", "language language and other words");
+        }
+        let dir = std::env::temp_dir().join(format!("nexus-spread-{}", std::process::id()));
+        let personalization = PersonalizationCache::new(dir.join("clicks"), dir.join("model"));
+        let sites = |params: &[(&str, &str)], offset| -> Vec<String> {
+            let params = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let response = run_search(
+                &index,
+                &ContentCache::new(dir.join("cache")),
+                &crate::config::RankingConfig::default(),
+                &crate::config::AiConfig::default(),
+                &personalization,
+                "language",
+                offset,
+                5,
+                &params,
+            )
+            .unwrap();
+            response.results.into_iter().map(|r| crate::webdoc::site_of(&r.domain.unwrap()).to_string()).collect()
+        };
+        let first = sites(&[], 0);
+        assert_eq!(first.iter().filter(|site| *site == "big.example").count(), 2, "{first:?}");
+        // Nothing is lost, only moved to later pages.
+        assert_eq!(first.len() + sites(&[], 5).len() + sites(&[], 10).len(), 11);
+        // Asking for the site, or preferring it, shows as much of it as fits.
+        assert_eq!(sites(&[("site", "big.example")], 0), ["big.example"; 5]);
+        assert_eq!(sites(&[("prefer", "big.example")], 0), ["big.example"; 5]);
+    }
+
+    #[test]
+    fn sites_can_be_blocked_preferred_or_selected_as_a_group() {
+        let mut index = Index::new();
+        for host in ["a.example", "b.example", "sub.c.example"] {
+            index_web_document(&mut index, &format!("https://{host}/"), "Rust", "rust ownership borrowing");
+        }
+        let dir = std::env::temp_dir().join(format!("nexus-sites-{}", std::process::id()));
+        let personalization = PersonalizationCache::new(dir.join("clicks"), dir.join("model"));
+        let domains = |name: &str, value: &str| -> Vec<String> {
+            run_search(
+                &index,
+                &ContentCache::new(dir.join("cache")),
+                &crate::config::RankingConfig::default(),
+                &crate::config::AiConfig::default(),
+                &personalization,
+                "rust",
+                0,
+                10,
+                &HashMap::from([(name.to_string(), value.to_string())]),
+            )
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|result| result.domain.unwrap())
+            .collect()
+        };
+        assert_eq!(domains("block", "https://www.a.example/page, c.example"), ["b.example"]);
+        assert_eq!(domains("prefer", "c.example")[0], "sub.c.example");
+        assert_eq!(domains("prefer", "b.example")[0], "b.example");
+        assert_eq!(domains("site", "a.example,b.example").len(), 2);
+        assert_eq!(domains("site", " , ").len(), 3);
     }
 }

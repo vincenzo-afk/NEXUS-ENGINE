@@ -1,0 +1,149 @@
+# Settings of the publicly hosted site (see docs/hosting.md).
+
+indexed_folders = []
+ignored_folders = [
+    ".svn",
+    ".hg",
+    "build",
+    "__pycache__",
+    ".cargo",
+    ".git",
+    "node_modules",
+    "venv",
+    "target",
+    "dist",
+    ".venv",
+]
+ignored_extensions = []
+ignore_hidden = true
+max_file_size_bytes = 26214400
+cache_size = 256
+thread_count = 0
+index_path = '/data/index.nxi'
+content_cache_dir = '/data/pages'
+clicks_path = '/data/clicks.nxc'
+personal_model_path = '/data/model.json'
+last_search_path = '/data/last_search.json'
+crawl_queue_path = '/data/queue.nxq'
+
+[ranking]
+bm25_k1 = 1.2000000476837158
+bm25_b = 0.75
+filename_boost = 2.0
+exact_match_boost = 1.5
+recency_boost = 1.100000023841858
+pagerank_weight = 0.5
+title_match_boost = 1.600000023841858
+url_match_boost = 1.2000000476837158
+click_weight = 0.15000000596046448
+trusted_domain_boost = 1.149999976158142
+spam_domain_penalty = 0.5
+trusted_domains = [
+    "wikipedia.org",
+    "github.com",
+    "docs.rs",
+    "developer.mozilla.org",
+]
+spam_domains = []
+local_boost = 1.2000000476837158
+hybrid_dedup_min_similarity = 0.800000011920929
+vector_weight = 0.4000000059604645
+spam_score_weight = 0.6000000238418579
+safety_block_threshold = 0.6000000238418579
+
+[web_crawl]
+user_agent = "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"
+max_pages = 500
+max_depth = 2
+default_delay_millis = 1000
+timeout_seconds = 12
+max_retries = 1
+respect_robots = true
+allowed_domains = [
+    "en.wikipedia.org",
+    "gutenberg.org",
+    "loc.gov",
+    "rust-lang.org",
+    "doc.rust-lang.org",
+    "docs.rs",
+    "developer.mozilla.org",
+    "docs.python.org",
+    "go.dev",
+    "nodejs.org",
+    "react.dev",
+    "git-scm.com",
+    "postgresql.org",
+    "sqlite.org",
+    "kernel.org",
+    "gnu.org",
+    "docker.com",
+    "kubernetes.io",
+    "rfc-editor.org",
+    "w3.org",
+    "iana.org",
+    "ietf.org",
+    "science.nasa.gov",
+    "usgs.gov",
+    "noaa.gov",
+    "home.cern",
+    "esa.int",
+    "cdc.gov",
+    "nih.gov",
+    "medlineplus.gov",
+    "who.int",
+    "un.org",
+    "unesco.org",
+    "european-union.europa.eu",
+    "usa.gov",
+    "gov.uk",
+    "creativecommons.org",
+    "eff.org",
+    "mozilla.org",
+    "archive.org",
+]
+max_page_size_bytes = 4194304
+max_pages_per_domain = 14
+discover_sitemaps = false
+discover_feeds = false
+onion_only = false
+
+[privacy]
+block_sponsored_results = true
+no_filter_bubble = true
+anonymize_queries = true
+disable_telemetry = true
+auto_delete_history_days = 90
+privacy_policy_url = "https://github.com/vincenzo-afk/NEXUS-ENGINE/blob/main/PRIVACY.md"
+
+[security]
+api_require_auth = false
+api_keys = []
+tls_min_version = "1.2"
+enable_certificate_pinning = false
+cors_allowed_origins = []
+
+[websocket]
+enabled = false
+bind_address = "127.0.0.1:8081"
+max_connections = 100
+message_rate_limit = 60
+
+[tor]
+enabled = false
+proxy_host = "127.0.0.1"
+proxy_port = 9050
+identity_rotation_minutes = 60
+
+[ai]
+enabled = false
+api_base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+rerank_top_n = 20
+summary_max_sources = 5
+timeout_seconds = 20
+
+[federation]
+enabled = false
+peers = []
+per_peer_timeout_ms = 3000

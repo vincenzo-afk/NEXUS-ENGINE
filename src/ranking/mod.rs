@@ -22,6 +22,11 @@ use crate::webdoc::WebPageMeta;
 use serde::Serialize;
 use std::collections::HashMap;
 
+/// How much higher a site ranks when the person searching prefers it: enough
+/// to lead among pages that match about as well, not to put a page that
+/// barely mentions the words above one that is about them.
+const PREFERRED_SITE_BOOST: f32 = 2.0;
+
 /// A human-readable breakdown of how a document's final score was
 /// computed, returned alongside search results so users (or the `--explain`
 /// CLI flag) can understand ranking decisions.
@@ -330,6 +335,9 @@ impl<'a> Scorer<'a> {
                 domain_quality_boost = config.spam_domain_penalty;
             } else if config.trusted_domains.contains(&web.domain) {
                 domain_quality_boost = config.trusted_domain_boost;
+            }
+            if config.preferred_domains.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site)) {
+                domain_quality_boost *= PREFERRED_SITE_BOOST;
             }
             // Applies to every crawled page based on its own content, unlike
             // the manual per-domain lists above.

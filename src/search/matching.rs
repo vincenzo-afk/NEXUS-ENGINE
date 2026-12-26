@@ -396,11 +396,8 @@ impl<'a> Evaluator<'a> {
                 store.get(id).is_some_and(|m| compare(m.modified_unix, *op, *date))
             }),
             FilterSite(domain) => Box::new(move |id| {
-                web.get(id).is_some_and(|m| {
-                    m.domain
-                        .strip_suffix(domain.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-                })
+                web.get(id)
+                    .is_some_and(|m| crate::webdoc::is_domain_or_subdomain(&m.domain, domain))
             }),
             FilterLang(lang) => Box::new(move |id| {
                 web.get(id).is_some_and(|m| m.lang.as_deref() == Some(lang.as_str()))

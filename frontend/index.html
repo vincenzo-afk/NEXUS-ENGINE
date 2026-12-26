@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#ffffff">
   <meta name="referrer" content="no-referrer">
+  <meta name="nexus-build" content="__NEXUS_BUILD__">
   <title>Nexus</title>
   <meta name="description" content="Nexus, a private search engine">
   <link rel="search" type="application/opensearchdescription+xml" title="Nexus" href="/opensearch.xml">
@@ -74,7 +75,10 @@
 
   <main id="main-content" class="main">
     <div id="filter-panel" class="filters" role="region" aria-label="Filters" hidden>
-      <label class="web-only">Site <input type="text" id="filter-site" placeholder="example.com" autocapitalize="off"></label>
+      <label class="web-only">Site <input type="text" id="filter-site" placeholder="example.com, example.org" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <label class="web-only">Site group
+        <select id="filter-group"></select>
+      </label>
       <label class="files-only">Type
         <select id="filter-filetype">
           <option value="">Any type</option>
@@ -100,6 +104,9 @@
         </select>
       </label>
       <button id="filter-reset" class="text-btn" type="button">Clear filters</button>
+      <button id="group-save" class="text-btn web-only" type="button" hidden>Save as group</button>
+      <button id="group-delete" class="text-btn web-only" type="button" hidden>Delete group</button>
+      <button id="my-sites-open" class="text-btn web-only" type="button">Preferred and blocked sites</button>
       <span class="filters-export">
         <button id="export-csv-btn" class="text-btn" type="button">Export CSV</button>
         <button id="export-json-btn" class="text-btn" type="button">Export JSON</button>
@@ -108,8 +115,17 @@
 
     <section id="results-section" aria-label="Results" hidden>
       <p id="results-stats" class="stats" aria-live="polite"></p>
+      <p id="correction" class="correction" hidden>Did you mean <button id="correction-btn" type="button"></button>?</p>
       <div id="instant-answer" class="answer" role="status" hidden></div>
+      <div id="ai-answer" class="ai-answer" hidden>
+        <button id="ai-ask" class="btn" type="button">Answer from these pages</button>
+        <div id="ai-text" aria-live="polite"></div>
+      </div>
       <div id="results-list" class="results" role="list"></div>
+      <section id="related" class="related" aria-label="Related searches" hidden>
+        <h2>Related searches</h2>
+        <div id="related-list" class="related-list"></div>
+      </section>
       <nav id="pagination" class="pages" aria-label="Pages" hidden></nav>
     </section>
 
@@ -129,8 +145,36 @@
 
   <footer class="foot">
     <span>No tracking. No ads.</span>
-    <button id="shortcuts-open" class="text-btn" type="button">Keyboard shortcuts</button>
+    <span>
+      <button id="whats-new-open" class="text-btn" type="button">What's new</button>
+      <button id="shortcuts-open" class="text-btn" type="button">Keyboard shortcuts</button>
+    </span>
   </footer>
+
+  <div id="update-bar" class="update-bar" role="status" hidden>
+    <span id="update-text"></span>
+    <button id="update-action" class="btn" type="button"></button>
+    <button id="update-close" class="icon-btn" type="button" aria-label="Dismiss">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+
+  <div id="whats-new" class="modal" role="dialog" aria-modal="true" aria-label="What's new" hidden>
+    <div class="modal-box">
+      <h2>What's new</h2>
+      <div id="whats-new-list" class="whats-new-list"></div>
+      <button id="whats-new-close" class="btn" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="my-sites" class="modal" role="dialog" aria-modal="true" aria-label="Preferred and blocked sites" hidden>
+    <div class="modal-box">
+      <h2>Preferred and blocked sites</h2>
+      <p>Preferred sites rank higher and blocked sites never appear. This list stays in this browser.</p>
+      <ul id="my-sites-list" class="menu-list"></ul>
+      <button id="my-sites-close" class="btn" type="button">Close</button>
+    </div>
+  </div>
 
   <div id="keyboard-shortcuts-help" class="modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden>
     <div class="modal-box">

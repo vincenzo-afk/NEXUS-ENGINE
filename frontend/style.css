@@ -227,6 +227,23 @@ body:not(.has-results) .tabs-bar { display: none; }
 .elsewhere a { padding: 9px 18px; border: 1px solid var(--line); border-radius: 999px; }
 .elsewhere a:hover { background: var(--soft); }
 
+.correction { margin-bottom: 18px; font-size: 1.05rem; }
+.correction button { color: var(--link); font-weight: 650; }
+.correction button:hover { text-decoration: underline; }
+.ai-answer { margin-bottom: 26px; }
+.ai-answer p { margin-bottom: 10px; white-space: pre-line; }
+.ai-answer ol { padding-left: 24px; color: var(--muted); font-size: .875rem; }
+#ai-text:not(:empty) { margin-top: 12px; }
+.site-menu { margin-left: 10px; }
+.site-menu button { padding: 2px 8px; border-radius: 6px; color: var(--muted); }
+.site-menu button:hover { background: var(--soft); color: var(--text); }
+.site-more { font-size: 1rem; line-height: 1; }
+.related { margin: 8px 0 24px; }
+.related h2 { margin-bottom: 12px; font-size: 1.1rem; }
+.related-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.related-list a { padding: 8px 16px; border-radius: 999px; background: var(--soft); color: var(--text); }
+.related-list a:hover { background: var(--accent-soft); }
+
 /* ---------- Footer and dialogs ---------- */
 .foot { display: flex; justify-content: space-between; align-items: center; padding: 10px 20px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); color: var(--muted); font-size: .85rem; }
 .modal { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px; background: rgb(10 12 20 / 50%); }
@@ -235,6 +252,14 @@ body:not(.has-results) .tabs-bar { display: none; }
 .modal-box dl > div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; }
 .modal-box dd { color: var(--muted); text-align: right; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.modal-box .menu-list { margin: 0 0 16px; }
+.modal-box .menu-list .menu-item { padding-left: 0; }
+.whats-new-list { margin: 16px 0; }
+.whats-new-list h3 { margin: 14px 0 6px; font-size: .95rem; }
+.whats-new-list ul { padding-left: 20px; color: var(--muted); }
+.update-bar { position: fixed; z-index: 35; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100vw - 24px); padding: 8px 8px 8px 20px; border: 1px solid var(--line); border-radius: 28px; background: var(--raised); box-shadow: var(--shadow); transform: translateX(-50%); }
+.update-bar .btn { flex: none; padding: 8px 18px; }
 
 /* ---------- Narrow screens ---------- */
 @media (max-width: 1000px) {
@@ -261,7 +286,9 @@ body:not(.has-results) .tabs-bar { display: none; }
 /* Fingers need bigger targets than a mouse pointer. */
 @media (pointer: coarse) {
   .icon-btn, .search-submit, .menu-remove, .pages button { min-width: 44px; min-height: 44px; }
-  .tab, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .elsewhere a { min-height: 44px; }
+  .tab, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .elsewhere a, .related-list a, .site-menu button { min-height: 44px; }
+  .site-more { min-width: 44px; }
+  .related-list a { display: inline-flex; align-items: center; }
   .elsewhere a { display: inline-flex; align-items: center; }
   .has-results .search-box { height: 52px; border-radius: 26px; }
   /* Below 16px, iOS zooms in when a field gets focus. */

@@ -1,0 +1,56 @@
+# Starting points for the web index of the hosted site (see docs/hosting.md).
+#
+# Public, authoritative pages on many subjects. The crawl follows robots.txt,
+# waits between requests to the same site and stays on these sites. Add a line
+# here and push to make the hosted site search something new; its domain also
+# belongs in `allowed_domains` in hosted/nexus.toml.
+
+# Reference
+https://www.gutenberg.org/
+https://www.loc.gov/
+
+# Programming
+https://www.rust-lang.org/learn
+https://doc.rust-lang.org/book/
+https://docs.rs/serde/latest/serde/
+https://developer.mozilla.org/en-US/docs/Web/HTTP
+https://developer.mozilla.org/en-US/docs/Web/JavaScript
+https://docs.python.org/3/tutorial/
+https://go.dev/doc/
+https://nodejs.org/en/learn
+https://react.dev/learn
+https://git-scm.com/doc
+https://www.postgresql.org/docs/current/
+https://sqlite.org/docs.html
+https://www.kernel.org/
+https://www.gnu.org/software/
+https://www.docker.com/
+https://kubernetes.io/docs/concepts/
+
+# Standards
+https://www.rfc-editor.org/rfc/rfc9309.html
+https://www.w3.org/standards/
+https://www.iana.org/domains/reserved
+https://www.ietf.org/
+
+# Science and health
+https://science.nasa.gov/solar-system/
+https://www.usgs.gov/
+https://www.noaa.gov/
+https://home.cern/science
+https://www.esa.int/
+https://www.cdc.gov/
+https://www.nih.gov/health-information
+https://medlineplus.gov/
+https://www.who.int/health-topics
+
+# World, law and rights
+https://www.un.org/en/about-us
+https://www.unesco.org/en
+https://european-union.europa.eu/index_en
+https://www.usa.gov/
+https://www.gov.uk/
+https://creativecommons.org/
+https://www.eff.org/
+https://www.mozilla.org/en-US/
+https://archive.org/about/

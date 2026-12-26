@@ -25,12 +25,13 @@ macro_rules! asset {
     };
 }
 
-static ASSETS: [Asset; 9] = [
+static ASSETS: [Asset; 10] = [
     asset!("index.html", "text/html; charset=utf-8"),
     asset!("style.css", "text/css; charset=utf-8"),
     asset!("app.js", "application/javascript; charset=utf-8"),
     asset!("sw.js", "application/javascript; charset=utf-8"),
     asset!("manifest.webmanifest", "application/manifest+json"),
+    asset!("whats-new.json", "application/json"),
     asset!("icon.svg", "image/svg+xml"),
     asset!("icon-192.png", "image/png"),
     asset!("icon-512.png", "image/png"),
@@ -53,10 +54,30 @@ impl Asset {
     /// The file's content: from `override_dir` if it is set and has the
     /// file, otherwise the copy inside the binary.
     pub fn load(&self, override_dir: Option<&Path>) -> Cow<'static, [u8]> {
-        override_dir
+        let content = override_dir
             .and_then(|dir| std::fs::read(dir.join(&self.path[1..])).ok())
-            .map_or(Cow::Borrowed(self.body), Cow::Owned)
+            .map_or(Cow::Borrowed(self.body), Cow::Owned);
+        if self.path != "/index.html" {
+            return content;
+        }
+        // The page carries the build it came from, so that it can tell when
+        // the server has moved on to a newer one.
+        let page = String::from_utf8_lossy(&content).replace("__NEXUS_BUILD__", build_id());
+        Cow::Owned(page.into_bytes())
     }
+}
+
+/// Identifies this version of the interface: it changes when, and only
+/// when, something a browser would have to load again has changed.
+pub fn build_id() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        let mut hash = crc32fast::Hasher::new();
+        for asset in &ASSETS {
+            hash.update(asset.body);
+        }
+        format!("{:08x}", hash.finalize())
+    })
 }
 
 /// A validator that changes whenever the content does, so browsers can keep
@@ -88,6 +109,16 @@ mod tests {
             let src = icon["src"].as_str().unwrap();
             assert!(find(src).is_some(), "{src} is not served");
         }
+    }
+
+    #[test]
+    fn page_names_its_build_and_release_notes_cover_this_version() {
+        let page = String::from_utf8(find("/").unwrap().load(None).into_owned()).unwrap();
+        assert!(page.contains(&format!("content=\"{}\"", build_id())));
+        let notes = find("/whats-new.json").unwrap().load(None);
+        let notes: serde_json::Value = serde_json::from_slice(&notes).unwrap();
+        assert_eq!(notes[0]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(!notes[0]["changes"].as_array().unwrap().is_empty());
     }
 
     #[test]

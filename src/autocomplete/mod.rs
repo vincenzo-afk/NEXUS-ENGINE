@@ -149,11 +149,67 @@ impl Autocomplete {
         matches.sort_unstable_by(order);
         matches.into_iter().map(|(term, _)| term.to_string()).collect()
     }
+
+    /// The query with every unknown word replaced by the closest known one,
+    /// or `None` if there is nothing to correct. Only plain words change:
+    /// quotes, filters and operators stay exactly as typed.
+    pub fn correct(&self, query: &str) -> Option<String> {
+        let mut changed = false;
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|word| match self.closest(word) {
+                Some(better) => {
+                    changed = true;
+                    better.to_string()
+                }
+                None => word.to_string(),
+            })
+            .collect();
+        changed.then(|| words.join(" "))
+    }
+
+    fn closest(&self, word: &str) -> Option<&str> {
+        let length = word.chars().count();
+        if length < 4 || !word.chars().all(char::is_alphabetic) || matches!(word, "NEAR") {
+            return None;
+        }
+        let word = crate::text::normalize(word);
+        if self.terms.binary_search_by(|(term, _)| (**term).cmp(word.as_str())).is_ok() {
+            return None;
+        }
+        // Two changes in a short word make a different word, not a typo.
+        let mut matcher = crate::spellcheck::BoundedLevenshtein::new(&word, if length < 6 { 1 } else { 2 });
+        let first = word.chars().next();
+        self.terms
+            .iter()
+            .filter(|(term, _)| term.chars().all(char::is_alphabetic))
+            .filter_map(|(term, frequency)| {
+                // People rarely get the first letter wrong.
+                let other_start = term.chars().next() != first;
+                Some(((matcher.distance(term)?, other_start, std::cmp::Reverse(*frequency)), &**term))
+            })
+            .min()
+            .map(|(_, term)| term)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrects_only_unknown_plain_words() {
+        let words = Autocomplete {
+            terms: [("language", 9), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
+                .map(|(term, frequency)| (term.into(), frequency))
+                .into(),
+        };
+        assert_eq!(words.correct("Rust programing langauge").unwrap(), "Rust programming language");
+        assert_eq!(words.correct("rusk").unwrap(), "rust");
+        assert_eq!(words.correct("rust language"), None);
+        assert_eq!(words.correct("\"langauge\" site:langauge.org -langauge"), None);
+        assert_eq!(words.correct("zebra"), None);
+    }
 
     #[test]
     fn history_save_replaces_existing_data_without_temp_files() {

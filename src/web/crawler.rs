@@ -43,6 +43,9 @@ pub struct CrawlOptions {
     pub queue_path: Option<PathBuf>,
 }
 
+/// The longest the crawler sits idle until some site may be asked again.
+const MAX_WAIT_MILLIS: u64 = 30_000;
+
 /// A summary of what happened during a crawl, printed by the CLI and
 /// returned by the search API's crawl-trigger endpoint (if enabled).
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -166,20 +169,23 @@ impl WebCrawler {
 
         while report.pages_fetched < self.config.max_pages {
             let Some(entry) = queue.pop_ready() else {
-                if queue.is_empty() {
-                    break;
+                // Every site left is resting between requests. Wait for the
+                // first, unless it asked for so long that the rest is better
+                // left to `--resume`.
+                match queue.millis_until_ready() {
+                    Some(wait) if wait <= MAX_WAIT_MILLIS => {
+                        debug!("all sites resting, waiting {wait} ms");
+                        std::thread::sleep(std::time::Duration::from_millis(wait.max(1)));
+                        continue;
+                    }
+                    _ => break,
                 }
-                // Nothing is ready yet (rate limits), but the queue isn't
-                // empty. In a real long-running crawl we'd sleep and
-                // retry; for a bounded CLI run we treat "nothing ready"
-                // as "done for now" and let the queue persist for resume.
-                debug!("no entries ready (rate-limited), pausing crawl");
-                break;
             };
 
             debug!("fetching: {}", entry.url);
 
             if !self.domain_allowed(&entry.domain) {
+                queue.not_fetched(&entry);
                 continue;
             }
 
@@ -187,10 +193,10 @@ impl WebCrawler {
                 let count = pages_per_domain.get(&entry.domain).copied().unwrap_or(0);
                 if count >= self.config.max_pages_per_domain {
                     debug!(
-                        "domain '{}' hit its per-domain crawl budget ({} pages), skipping {}",
-                        entry.domain, self.config.max_pages_per_domain, entry.url
+                        "domain '{}' hit its per-domain crawl budget ({} pages)",
+                        entry.domain, self.config.max_pages_per_domain
                     );
-                    report.pages_skipped_domain_budget += 1;
+                    queue.pause_domain(entry);
                     continue;
                 }
             }
@@ -204,6 +210,7 @@ impl WebCrawler {
                 let path_and_query = request_target(&url);
                 if !robots.is_allowed(&self.config.user_agent, &path_and_query) {
                     report.pages_skipped_robots += 1;
+                    queue.not_fetched(&entry);
                     continue;
                 }
             }
@@ -258,6 +265,11 @@ impl WebCrawler {
                 &entry.url,
             );
 
+            // Relative links count from the address that was really served.
+            // The canonical one has lost its trailing slash, which would turn
+            // "page.html" on /docs/ into /page.html.
+            let base = Url::parse(&response.final_url).unwrap_or_else(|_| url.clone());
+
             // Populated by the classify pass in the `Html` arm below; other
             // formats have no HTML to run the heuristics on, so they stay
             // at the neutral "not spam, not flagged" default rather than
@@ -297,14 +309,14 @@ impl WebCrawler {
                             .iter()
                             .filter(|l| !l.nofollow)
                             .filter_map(|l| {
-                                canonical::resolve(&url, &l.href)
+                                canonical::resolve(&base, &l.href)
                                     .map(|resolved| (resolved.to_string(), l.anchor_text.clone()))
                             })
                             .collect();
                         let feed_urls: Vec<String> = extracted
                             .feed_urls
                             .iter()
-                            .filter_map(|href| canonical::resolve(&url, href))
+                            .filter_map(|href| canonical::resolve(&base, href))
                             .map(|u| u.to_string())
                             .collect();
                         (
@@ -566,6 +578,7 @@ impl WebCrawler {
         webdoc::pagerank::compute_and_store(&mut index.web, webdoc::pagerank::DEFAULT_DAMPING);
 
         report.queue_remaining = queue.len();
+        report.pages_skipped_domain_budget = queue.paused_len();
         if let Some(path) = &options.queue_path {
             if queue.is_empty() {
                 let _ = std::fs::remove_file(path);

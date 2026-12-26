@@ -139,6 +139,8 @@ nexus search "release notes" --mode both --limit 10
 
 The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first. When nothing matches, the page links to the same search on other engines.
 
+Results come with spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
+
 ### Desktop, Android and other devices
 
 The web interface is compiled into the `nexus` binary, so that one file is all you need to copy to a machine.
@@ -171,7 +173,8 @@ nexus serve --bind 127.0.0.1:8080
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Reports index and service health. |
-| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. |
+| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites. |
+| `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
 | `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
 | `GET` | `/opensearch.xml` | Serves an OpenSearch description document. |
@@ -255,7 +258,7 @@ cargo build --release
 
 Set `NEXUS_FRONTEND_DIR=./frontend` to serve the web interface from disk while editing it.
 
-For a hosted public interface, deploy a separate gateway that handles TLS, request limits, authentication where appropriate, observability, and process supervision. The native `nexus serve` process is suitable as the search engine behind that gateway, not as a standalone internet-facing boundary. [3] [5]
+For a public site, run `nexus serve --public` behind a gateway that handles TLS and process supervision: only crawled web pages are then searchable, never local files. The repository deploys itself to Vercel this way; see [docs/hosting.md](docs/hosting.md). [3] [5]
 
 ## Contributing
 

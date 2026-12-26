@@ -107,6 +107,16 @@ implicit:
   when `anonymize_queries` is enabled), which is not automatic just
   because the struct exists.
 
+## The hosted site
+
+On a public site (`nexus serve --public`) your searches reach that server, as
+with any web search engine. Nexus does not write them to its log or link them to
+you; it holds your network address in memory only, for the rate limit. The
+hosting company may keep its own request logs, which include search addresses.
+History, saved searches, and preferred and blocked sites stay in your browser;
+the last two are sent along with a search so that they can be applied. For
+searches nobody else can see, run Nexus on your own device.
+
 ## Reporting a concern
 
 This is an open-source project; if you find a privacy or security issue,

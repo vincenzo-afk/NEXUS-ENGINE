@@ -345,6 +345,10 @@ fn search_with_personalization(
         }
     }
 
+    if matches!(mode, SearchMode::Web | SearchMode::Both) && !names_a_site(query) {
+        spread_sites(&mut ranked, &config.preferred_domains);
+    }
+
     let total = ranked.len();
     let web_count = ranked.iter().filter(|r| r.web.is_some()).count();
     let results = top_page(ranked, offset, limit)
@@ -360,6 +364,37 @@ fn search_with_personalization(
         instant_answer: None,
         #[cfg(not(target_family = "wasm"))]
         federated_results: None,
+    }
+}
+
+/// Whether the query asks for particular sites. Such a search is meant to
+/// return as much from them as it can.
+fn names_a_site(query: &QueryNode) -> bool {
+    match query {
+        QueryNode::FilterSite(_) => true,
+        QueryNode::And(children) | QueryNode::Or(children) => children.iter().any(names_a_site),
+        _ => false,
+    }
+}
+
+/// Keeps one site from filling the page: its best two results stand as they
+/// are, and each further one counts for less, so that nearly as good results
+/// from other sites come first. Nothing is dropped.
+fn spread_sites(ranked: &mut Vec<Ranked>, preferred: &[String]) {
+    const FULL_SCORE_RESULTS: i32 = 2;
+    const FURTHER_RESULT_FACTOR: f32 = 0.6;
+    ranked.sort_unstable_by(best_first);
+    let mut seen: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
+    for result in ranked.iter_mut() {
+        let Some(web) = result.web else { continue };
+        if preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site)) {
+            continue;
+        }
+        let count = seen.entry(crate::webdoc::site_of(&web.domain)).or_insert(0);
+        *count += 1;
+        if *count > FULL_SCORE_RESULTS {
+            result.explanation.final_score *= FURTHER_RESULT_FACTOR.powi(*count - FULL_SCORE_RESULTS);
+        }
     }
 }
 
@@ -528,22 +563,23 @@ fn rank<'a>(
     ranked
 }
 
+fn best_first(a: &Ranked, b: &Ranked) -> std::cmp::Ordering {
+    b.score()
+        .total_cmp(&a.score())
+        .then_with(|| a.metadata.path.cmp(&b.metadata.path))
+        .then_with(|| a.doc_id.cmp(&b.doc_id))
+}
+
 /// The requested page in best-first order. Only the entries up to the end of
 /// the page are sorted. Ties are broken by path and then ID, so that pages
 /// never overlap.
 fn top_page(mut ranked: Vec<Ranked>, offset: usize, limit: usize) -> Vec<Ranked> {
-    let order = |a: &Ranked, b: &Ranked| {
-        b.score()
-            .total_cmp(&a.score())
-            .then_with(|| a.metadata.path.cmp(&b.metadata.path))
-            .then_with(|| a.doc_id.cmp(&b.doc_id))
-    };
     let end = offset.saturating_add(limit);
     if end < ranked.len() {
-        ranked.select_nth_unstable_by(end, order);
+        ranked.select_nth_unstable_by(end, best_first);
         ranked.truncate(end);
     }
-    ranked.sort_unstable_by(order);
+    ranked.sort_unstable_by(best_first);
     ranked.drain(..offset.min(ranked.len()));
     ranked
 }

@@ -1,0 +1,20 @@
+[
+  {
+    "version": "0.4.0",
+    "date": "2026-12-26",
+    "changes": [
+      "Misspelled a word? Nexus now suggests the right one.",
+      "Related searches help you narrow down a result list.",
+      "Prefer or block any site from the menu next to a result.",
+      "Site groups search several sites at once, and you can save your own.",
+      "New instant answers: percentages, number bases, colours and days until a date.",
+      "A redesigned interface that works on phones, tablets and desktops, and can be installed as an app.",
+      "Nexus tells you when a new version is ready."
+    ]
+  },
+  {
+    "version": "0.3.0",
+    "date": "2026-08-22",
+    "changes": ["Search for web pages, your own files and onion pages in one place."]
+  }
+]
