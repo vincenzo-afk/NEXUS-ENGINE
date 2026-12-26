@@ -9,9 +9,11 @@
 //! fingerprints differ in only a handful of bits are almost certainly the
 //! same underlying content.
 
-use log::debug;
+use crate::document::DocId;
+use crate::index::compact::DocMap;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// Number of consecutive tokens per shingle. 4-5 is a common choice: long
@@ -36,40 +38,35 @@ impl SimHash {
     /// then each shingle's hash is folded into a 64-dimension weighted
     /// vote, which is finally collapsed to a bit pattern.
     pub fn compute(text: &str) -> SimHash {
-        debug!("computing SimHash ({} bytes)", text.len());
         let normalized = crate::text::normalize(text);
-        let tokens: Vec<String> = crate::text::tokenize(&normalized)
-            .into_iter()
-            .map(|t| t.text)
-            .collect();
+        let words: Vec<&str> = crate::text::words(&normalized).map(|(_, word)| word).collect();
+        SimHash::from_words(&words)
+    }
 
-        if tokens.is_empty() {
+    /// Computes the SimHash of already normalized and tokenized text. Text
+    /// shorter than one shingle is treated as a single shingle, so very
+    /// short documents still get a usable fingerprint.
+    pub fn from_words(words: &[&str]) -> SimHash {
+        if words.is_empty() {
             return SimHash(0);
         }
-
-        let shingles = shingles(&tokens, SHINGLE_SIZE);
-        let mut weights = [0i64; 64];
-
-        for shingle in &shingles {
+        // Each bit starts one vote per shingle down and gains two for every
+        // shingle that sets it, i.e. +1 if set and -1 if not.
+        let mut votes = [0i32; 64];
+        let mut shingle_count = 0i32;
+        for shingle in words.windows(SHINGLE_SIZE.min(words.len())) {
             let hash = hash_shingle(shingle);
-            for bit in 0..64u32 {
-                if (hash >> bit) & 1 == 1 {
-                    weights[bit as usize] += 1;
-                } else {
-                    weights[bit as usize] -= 1;
-                }
+            shingle_count += 1;
+            for (bit, vote) in votes.iter_mut().enumerate() {
+                *vote += ((hash >> bit) & 1) as i32;
             }
         }
-
-        let mut fingerprint: u64 = 0;
-        for (bit, &weight) in weights.iter().enumerate() {
-            if weight > 0 {
-                fingerprint |= 1 << bit;
-            }
-        }
-        let result = SimHash(fingerprint);
-        debug!("SimHash: {:016x}", result.0);
-        result
+        let fingerprint = votes
+            .iter()
+            .enumerate()
+            .filter(|(_, &vote)| 2 * vote > shingle_count)
+            .fold(0u64, |bits, (bit, _)| bits | 1 << bit);
+        SimHash(fingerprint)
     }
 
     /// Hamming distance to another fingerprint: the number of differing bits.
@@ -95,20 +92,6 @@ impl SimHash {
     }
 }
 
-/// Builds overlapping windows of `size` consecutive tokens each. Returns a
-/// single shingle containing every token if there are fewer than `size`
-/// tokens total, so very short documents still produce a usable
-/// fingerprint.
-fn shingles<'a>(tokens: &'a [String], size: usize) -> Vec<Vec<&'a str>> {
-    if tokens.len() <= size {
-        return vec![tokens.iter().map(|s| s.as_str()).collect()];
-    }
-    tokens
-        .windows(size)
-        .map(|w| w.iter().map(|s| s.as_str()).collect())
-        .collect()
-}
-
 fn hash_shingle(shingle: &[&str]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for token in shingle {
@@ -119,26 +102,32 @@ fn hash_shingle(shingle: &[&str]) -> u64 {
     hasher.finish()
 }
 
-/// A plain, exact content hash (SHA-1-strength via a 64-bit FNV-style
-/// mix over normalized text), used to catch byte-for-byte duplicates
+/// A plain hash of the normalized text, used to catch exact duplicates
 /// cheaply before falling back to the more expensive SimHash comparison
 /// against every other crawled page.
 pub fn exact_content_hash(text: &str) -> u64 {
-    let normalized = crate::text::normalize(text);
+    hash_normalized(&crate::text::normalize(text))
+}
+
+/// [`exact_content_hash`] for text that is already normalized.
+pub fn hash_normalized(normalized: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     normalized.hash(&mut hasher);
     hasher.finish()
 }
 
-/// An index of previously-seen SimHash fingerprints, used to check new
-/// pages during a crawl against everything crawled so far. Linear in the
-/// number of crawled pages; fine for the tens-of-thousands-of-pages scale
-/// a single-machine crawler operates at. A production-scale engine would
-/// bucket fingerprints (e.g. by top N bits) to avoid the O(n) scan.
+/// Fingerprints of every indexed document, used to check new pages during a
+/// crawl against everything seen so far. Registering, removing, and looking
+/// up a document are constant-time. A near-duplicate check compares against
+/// every stored fingerprint, which is one XOR and popcount each.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DuplicateIndex {
-    exact: std::collections::HashMap<u64, crate::document::DocId>,
-    fuzzy: Vec<(crate::document::DocId, SimHash)>,
+    exact: HashMap<u64, DocId>,
+    doc_ids: Vec<DocId>,
+    fingerprints: Vec<SimHash>,
+    content_hashes: Vec<u64>,
+    /// Position of each document in the three arrays above.
+    slots: DocMap<u32>,
 }
 
 impl DuplicateIndex {
@@ -149,55 +138,68 @@ impl DuplicateIndex {
 
     /// Checks whether `text` duplicates (exactly or near-) a
     /// previously-registered document, returning that document's ID if so.
-    pub fn find_duplicate(&self, text: &str) -> Option<crate::document::DocId> {
-        let exact_hash = exact_content_hash(text);
-        if let Some(&doc_id) = self.exact.get(&exact_hash) {
+    /// Among several near-duplicates the oldest document wins.
+    pub fn find_duplicate(&self, text: &str) -> Option<DocId> {
+        if let Some(&doc_id) = self.exact.get(&exact_content_hash(text)) {
             return Some(doc_id);
         }
-        let sim = SimHash::compute(text);
-        self.fuzzy
+        let fingerprint = SimHash::compute(text);
+        self.fingerprints
             .iter()
-            .find(|(_, existing)| sim.is_near_duplicate_of(existing))
-            .map(|(doc_id, _)| *doc_id)
+            .zip(&self.doc_ids)
+            .filter(|(existing, _)| fingerprint.is_near_duplicate_of(existing))
+            .map(|(_, &doc_id)| doc_id)
+            .min()
     }
 
     /// Registers `doc_id`'s content so future documents can be checked
-    /// against it. If `doc_id` was already registered (e.g. re-indexed
-    /// after a file change), its previous fuzzy-match entry is replaced
-    /// rather than left in place — otherwise repeated re-indexing of the
-    /// same document would accumulate stale entries in `fuzzy` forever.
-    pub fn register(&mut self, doc_id: crate::document::DocId, text: &str) {
-        let exact_hash = exact_content_hash(text);
-        self.exact.insert(exact_hash, doc_id);
-        self.fuzzy.retain(|(id, _)| *id != doc_id);
-        let sim = SimHash::compute(text);
-        self.fuzzy.push((doc_id, sim));
+    /// against it, replacing whatever was registered for it before.
+    pub fn register(&mut self, doc_id: DocId, text: &str) {
+        self.insert(doc_id, exact_content_hash(text), SimHash::compute(text));
+    }
+
+    /// [`DuplicateIndex::register`] with hashes that were already computed.
+    pub fn insert(&mut self, doc_id: DocId, content_hash: u64, fingerprint: SimHash) {
+        self.remove(doc_id);
+        self.exact.insert(content_hash, doc_id);
+        self.slots.insert(doc_id, self.doc_ids.len() as u32);
+        self.doc_ids.push(doc_id);
+        self.fingerprints.push(fingerprint);
+        self.content_hashes.push(content_hash);
     }
 
     /// Returns the registered fingerprint for `doc_id`, if it has been
     /// registered. Used for cross-source (local vs. web) similarity
     /// comparisons, e.g. by hybrid search mode's dedup step.
-    pub fn simhash_of(&self, doc_id: crate::document::DocId) -> Option<SimHash> {
-        self.fuzzy
-            .iter()
-            .find(|(id, _)| *id == doc_id)
-            .map(|(_, sim)| *sim)
+    pub fn simhash_of(&self, doc_id: DocId) -> Option<SimHash> {
+        let slot = *self.slots.get(&doc_id)?;
+        self.fingerprints.get(slot as usize).copied()
     }
 
     /// Removes a previously-registered document (e.g. on re-crawl/removal).
-    pub fn remove(&mut self, doc_id: crate::document::DocId) {
-        self.exact.retain(|_, id| *id != doc_id);
-        self.fuzzy.retain(|(id, _)| *id != doc_id);
+    pub fn remove(&mut self, doc_id: DocId) {
+        let Some(slot) = self.slots.remove(&doc_id) else { return };
+        let slot = slot as usize;
+        self.doc_ids.swap_remove(slot);
+        self.fingerprints.swap_remove(slot);
+        let content_hash = self.content_hashes.swap_remove(slot);
+        if let Some(&moved) = self.doc_ids.get(slot) {
+            self.slots.insert(moved, slot as u32);
+        }
+        // A later document with identical content may own this entry.
+        if self.exact.get(&content_hash) == Some(&doc_id) {
+            self.exact.remove(&content_hash);
+        }
     }
 
     /// Number of documents currently registered.
     pub fn len(&self) -> usize {
-        self.fuzzy.len()
+        self.doc_ids.len()
     }
 
     /// Returns `true` if no documents are registered.
     pub fn is_empty(&self) -> bool {
-        self.fuzzy.is_empty()
+        self.doc_ids.is_empty()
     }
 }
 
@@ -285,5 +287,20 @@ mod tests {
         let b = SimHash(0b0000_1111); // 4 bits differ out of 64
         let expected = 1.0 - (4.0 / 64.0);
         assert!((a.similarity(&b) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn removal_keeps_the_other_documents_reachable() {
+        let mut index = DuplicateIndex::new();
+        for id in 0..5 {
+            index.insert(id, u64::from(id), SimHash(u64::from(id)));
+        }
+        index.remove(1);
+        index.remove(4);
+        assert_eq!(index.len(), 3);
+        for id in [0, 2, 3] {
+            assert_eq!(index.simhash_of(id), Some(SimHash(u64::from(id))));
+        }
+        assert_eq!(index.simhash_of(1), None);
     }
 }

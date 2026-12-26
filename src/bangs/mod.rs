@@ -86,6 +86,12 @@ impl BangTable {
         BangTable { bangs }
     }
 
+    /// The built-in table, built once and shared.
+    pub fn builtin() -> &'static BangTable {
+        static BUILTIN: std::sync::OnceLock<BangTable> = std::sync::OnceLock::new();
+        BUILTIN.get_or_init(BangTable::from_builtin)
+    }
+
     /// Registers or overrides a custom bang, e.g. from user configuration.
     /// `name` and `url_template` are leaked to get a `'static` lifetime
     /// matching [`Bang`]'s fields; this is fine for the small, bounded

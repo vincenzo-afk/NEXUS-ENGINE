@@ -2,17 +2,14 @@
 //! tracking of recent and popular searches so the CLI can surface useful
 //! completions even before the user finishes typing.
 
-mod trie;
-
+use crate::document::DocId;
 use crate::error::{NexusError, Result};
-use crate::index::vocabulary::Vocabulary;
-use log::debug;
+use crate::index::Index;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use trie::Trie;
 
 const MAX_RECENT_SEARCHES: usize = 50;
 static HISTORY_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -104,39 +101,53 @@ impl SearchHistory {
 
 /// Provides prefix-based term suggestions backed by the index vocabulary.
 pub struct Autocomplete {
-    trie: Trie,
+    /// Terms with their document frequency, sorted by term. All completions
+    /// of a prefix are therefore one contiguous range.
+    terms: Vec<(Box<str>, u32)>,
 }
 
 impl Autocomplete {
-    /// Builds an autocomplete index from every term currently in the
-    /// vocabulary. Terms are weighted by how many documents contain them
-    /// (a cheap proxy for how "common" / useful a completion is).
-    pub fn build(vocabulary: &Vocabulary, document_frequencies: &HashMap<String, u32>) -> Self {
-        debug!(
-            "building autocomplete trie from {} vocabulary terms",
-            vocabulary.len()
-        );
-        let mut trie = Trie::new();
-        for (term, _) in vocabulary.iter() {
-            let weight = document_frequencies.get(term).copied().unwrap_or(1);
-            for _ in 0..weight.max(1) {
-                trie.insert(term);
-            }
-        }
-        Autocomplete { trie }
+    /// Builds suggestions from every term that still occurs in a document.
+    /// Terms are weighted by how many documents contain them (a cheap proxy
+    /// for how "common" / useful a completion is).
+    pub fn build(index: &Index) -> Self {
+        Self::build_from(index, |_| true)
     }
 
-    /// Returns up to `limit` vocabulary terms starting with `prefix`.
+    /// Like [`Autocomplete::build`], but only from the documents `include`
+    /// accepts, so that suggestions for one source never reveal words that
+    /// occur only in another.
+    pub fn build_from(index: &Index, include: impl Fn(DocId) -> bool) -> Self {
+        let terms = index
+            .vocabulary
+            .sorted()
+            .iter()
+            .filter_map(|&id| {
+                let postings = index.inverted.postings_for(id)?;
+                let frequency = postings.doc_ids().iter().filter(|&&doc| include(doc)).count() as u32;
+                let term = index.vocabulary.term_for_id(id)?;
+                (frequency > 0).then(|| (term.into(), frequency))
+            })
+            .collect();
+        Autocomplete { terms }
+    }
+
+    /// Returns up to `limit` vocabulary terms starting with `prefix`, most
+    /// widely used first, then alphabetically.
     pub fn suggest(&self, prefix: &str, limit: usize) -> Vec<String> {
-        debug!("autocomplete suggest: prefix='{}', limit={}", prefix, limit);
-        let normalized = crate::text::normalize(prefix);
-        let results = self.trie.suggest(&normalized, limit);
-        debug!(
-            "autocomplete: {} suggestions for '{}'",
-            results.len(),
-            prefix
-        );
-        results
+        let prefix = crate::text::normalize(prefix);
+        let from = self.terms.partition_point(|(term, _)| **term < *prefix);
+        let count = self.terms[from..].partition_point(|(term, _)| term.starts_with(&prefix));
+        let mut matches: Vec<&(Box<str>, u32)> = self.terms[from..from + count].iter().collect();
+        let order = |a: &&(Box<str>, u32), b: &&(Box<str>, u32)| {
+            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
+        if limit < matches.len() {
+            matches.select_nth_unstable_by(limit, order);
+            matches.truncate(limit);
+        }
+        matches.sort_unstable_by(order);
+        matches.into_iter().map(|(term, _)| term.to_string()).collect()
     }
 }
 
@@ -170,5 +181,34 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("history.nxh")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn suggests_live_terms_by_prefix_most_common_first() {
+        let mut index = Index::new();
+        let add = |index: &mut Index, name: &str, content: &str| {
+            index.index_document(crate::document::Document {
+                metadata: crate::document::DocumentMetadata {
+                    path: name.into(),
+                    file_name: name.to_string(),
+                    extension: "txt".to_string(),
+                    size_bytes: 0,
+                    modified_unix: 0,
+                    token_count: 0,
+                    acl: crate::entity::Acl::public(),
+                },
+                content: content.to_string(),
+            })
+        };
+        add(&mut index, "a", "rust rusty java");
+        add(&mut index, "b", "rusty rustacean");
+        let removed = add(&mut index, "c", "rustic");
+        index.remove_document(removed);
+
+        let autocomplete = Autocomplete::build(&index);
+        assert_eq!(autocomplete.suggest("RUS", 10), vec!["rusty", "rust", "rustacean"]);
+        assert_eq!(autocomplete.suggest("rus", 1), vec!["rusty"]);
+        assert!(autocomplete.suggest("rus", 0).is_empty());
+        assert!(autocomplete.suggest("xyz", 10).is_empty());
     }
 }

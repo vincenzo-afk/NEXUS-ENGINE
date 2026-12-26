@@ -4,7 +4,7 @@
 mod levenshtein;
 
 use crate::index::vocabulary::Vocabulary;
-pub use levenshtein::levenshtein_distance;
+pub use levenshtein::{levenshtein_distance, BoundedLevenshtein};
 use log::debug;
 
 /// A single spelling suggestion, with its distance from the queried term
@@ -34,24 +34,12 @@ pub fn suggest(term: &str, vocabulary: &Vocabulary, limit: usize) -> Vec<Suggest
         return Vec::new();
     }
 
+    let mut matcher = BoundedLevenshtein::new(term, MAX_SUGGESTION_DISTANCE);
     let mut candidates: Vec<Suggestion> = vocabulary
         .iter()
         .filter_map(|(candidate, _)| {
-            // Skip candidates whose length alone rules out being within the
-            // max distance; a cheap pre-filter before the O(n*m) DP.
-            let len_diff = (candidate.len() as i64 - term.len() as i64).unsigned_abs() as u32;
-            if len_diff > MAX_SUGGESTION_DISTANCE {
-                return None;
-            }
-            let distance = levenshtein_distance(term, candidate);
-            if distance > 0 && distance <= MAX_SUGGESTION_DISTANCE {
-                Some(Suggestion {
-                    term: candidate.to_string(),
-                    distance,
-                })
-            } else {
-                None
-            }
+            let distance = matcher.distance(candidate)?;
+            Some(Suggestion { term: candidate.to_string(), distance })
         })
         .collect();
 

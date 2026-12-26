@@ -66,7 +66,7 @@ pub struct Document {
 
 /// Converts a [`SystemTime`] into a UNIX timestamp, saturating at zero for
 /// times before the epoch (which should not occur in practice).
-fn to_unix_seconds(time: SystemTime) -> i64 {
+pub fn to_unix_seconds(time: SystemTime) -> i64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

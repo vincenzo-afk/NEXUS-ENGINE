@@ -12,15 +12,15 @@
 //! terms, which in practice lands on the sentence that best represents why
 //! the document matched.
 
-use log::debug;
-
 use crate::error::{NexusError, Result};
 use crate::text;
 use std::collections::HashSet;
 use std::path::Path;
 
 /// Number of characters of context to include on each side of a match.
-const CONTEXT_CHARS: usize = 60;
+const CONTEXT_CHARS: usize = 90;
+/// Excerpts are extended to whole words up to this many bytes long.
+const MAX_WORD: usize = 40;
 
 /// A highlighted snippet plus the character offsets (within the snippet)
 /// of every highlighted match, so a UI can render highlighting without
@@ -44,70 +44,88 @@ pub fn generate(path: &Path, terms: &HashSet<String>) -> Result<Snippet> {
 /// (used for web pages, whose text comes from the content cache rather
 /// than a re-readable file path).
 pub fn generate_from_content(content: &str, terms: &HashSet<String>) -> Snippet {
-    let normalized = text::normalize(content);
-    let tokens = text::tokenize(&normalized);
-
-    let matches: Vec<&text::Token> = tokens.iter().filter(|t| terms.contains(&t.text)).collect();
-
-    debug!(
-        "generating snippet: {} query terms, {} matches in content",
-        terms.len(),
-        matches.len()
-    );
+    // The excerpt keeps the document's own capitalisation; only the comparison
+    // with the (normalized) query terms ignores it.
+    let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut wanted: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !text::is_unindexable(term))
+        .collect();
+    wanted.sort_unstable();
+    let matches: Vec<TermMatch> = text::words(&content)
+        .filter_map(|(start, word)| {
+            let term = if word.is_ascii() {
+                wanted.iter().position(|w| w.eq_ignore_ascii_case(word))?
+            } else {
+                let word = text::normalize(word);
+                wanted.iter().position(|&w| w == word)?
+            };
+            Some(TermMatch { start, end: start + word.len(), term })
+        })
+        .collect();
 
     if matches.is_empty() {
-        let preview: String = normalized.chars().take(CONTEXT_CHARS * 2).collect();
+        let preview: String = content.chars().take(CONTEXT_CHARS * 2).collect();
         return Snippet {
             text: preview,
             total_matches: 0,
         };
     }
 
-    let anchor = best_anchor(&matches);
-    let start = (anchor.start_offset as usize).saturating_sub(CONTEXT_CHARS);
-    let end = (anchor.end_offset as usize + CONTEXT_CHARS).min(normalized.len());
+    let anchor = best_anchor(&matches, wanted.len());
+    let start = anchor.start.saturating_sub(CONTEXT_CHARS);
+    let end = (anchor.end + CONTEXT_CHARS).min(content.len());
 
     // Clamp to char boundaries since we're slicing a UTF-8 string by byte offset.
-    let start = clamp_to_char_boundary(&normalized, start, false);
-    let end = clamp_to_char_boundary(&normalized, end, true);
-
-    let window = &normalized[start..end];
-    let highlighted = highlight_window(window, start, &matches, terms);
+    let start = word_start(&content, clamp_to_char_boundary(&content, start, false));
+    let end = word_end(&content, clamp_to_char_boundary(&content, end, true));
 
     Snippet {
-        text: highlighted,
+        text: highlight_window(&content, start..end, &matches),
         total_matches: matches.len(),
     }
 }
 
-/// Picks the match token whose `CONTEXT_CHARS`-radius window contains the
+/// One occurrence of a query term, as a byte range of the text.
+#[derive(Debug, Clone, Copy)]
+struct TermMatch {
+    start: usize,
+    end: usize,
+    /// Which query term matched.
+    term: usize,
+}
+
+/// Picks the match whose `CONTEXT_CHARS`-radius window contains the
 /// greatest number of *distinct* query terms (ties broken by earliest
 /// position), so the returned snippet reads like the sentence most
 /// representative of the match rather than just wherever the first term
-/// happened to appear.
-fn best_anchor<'a>(matches: &[&'a text::Token]) -> &'a text::Token {
-    let mut best_idx = 0;
-    let mut best_score = 0usize;
-
-    for (i, candidate) in matches.iter().enumerate() {
-        let window_start = candidate.start_offset.saturating_sub(CONTEXT_CHARS as u32);
-        let window_end = candidate.end_offset + CONTEXT_CHARS as u32;
-
-        let mut distinct: HashSet<&str> = HashSet::new();
-        for other in matches {
-            if other.start_offset >= window_start && other.end_offset <= window_end {
-                distinct.insert(other.text.as_str());
-            }
+/// happened to appear. Matches are in text order, so the window's edges only
+/// move forward and the whole scan is linear.
+fn best_anchor(matches: &[TermMatch], term_count: usize) -> TermMatch {
+    let mut occurrences = vec![0usize; term_count];
+    let mut distinct = 0;
+    let (mut first, mut past) = (0, 0);
+    let (mut best, mut best_score) = (matches[0], 0);
+    for candidate in matches {
+        while past < matches.len() && matches[past].end <= candidate.end + CONTEXT_CHARS {
+            let count = &mut occurrences[matches[past].term];
+            distinct += usize::from(*count == 0);
+            *count += 1;
+            past += 1;
         }
-        let score = distinct.len();
-
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
+        while matches[first].start < candidate.start.saturating_sub(CONTEXT_CHARS) {
+            let count = &mut occurrences[matches[first].term];
+            *count -= 1;
+            distinct -= usize::from(*count == 0);
+            first += 1;
+        }
+        if distinct > best_score {
+            best_score = distinct;
+            best = *candidate;
         }
     }
-
-    matches[best_idx]
+    best
 }
 
 /// Moves `offset` to the nearest valid UTF-8 char boundary, searching
@@ -124,52 +142,40 @@ fn clamp_to_char_boundary(s: &str, mut offset: usize, forward: bool) -> usize {
     offset
 }
 
-/// Wraps each matching token within `window` in `**...**` markers. `window`
-/// starts at byte `window_start` within the original normalized string, so
-/// token offsets are adjusted accordingly.
-fn highlight_window(
-    window: &str,
-    window_start: usize,
-    matches: &[&text::Token],
-    terms: &HashSet<String>,
-) -> String {
-    let mut result = String::new();
-    let mut cursor = 0usize;
+/// The start of the word `offset` falls in, so excerpts don't begin mid-word.
+fn word_start(s: &str, offset: usize) -> usize {
+    // Text without spaces (Chinese, minified code) is cut where it is.
+    let space = s[..offset].rfind(' ').map_or(0, |space| space + 1);
+    if offset - space <= MAX_WORD { space } else { offset }
+}
 
-    let mut relevant: Vec<&&text::Token> = matches
-        .iter()
-        .filter(|t| {
-            (t.start_offset as usize) >= window_start
-                && (t.end_offset as usize) <= window_start + window.len()
-        })
-        .collect();
-    relevant.sort_by_key(|t| t.start_offset);
+/// The end of the word `offset` falls in.
+fn word_end(s: &str, offset: usize) -> usize {
+    let space = s[offset..].find(' ').map_or(s.len(), |space| offset + space);
+    if space - offset <= MAX_WORD { space } else { offset }
+}
 
-    for token in relevant {
-        if !terms.contains(&token.text) {
-            continue;
-        }
-        let local_start = token.start_offset as usize - window_start;
-        let local_end = token.end_offset as usize - window_start;
-        if local_start < cursor {
-            continue; // overlapping token, skip
-        }
-        result.push_str(&window[cursor..local_start]);
-        result.push_str("**");
-        result.push_str(&window[local_start..local_end]);
-        result.push_str("**");
-        cursor = local_end;
+/// Copies `range` of `content`, wrapping each match in `**...**` markers and
+/// marking the ends that were cut off.
+fn highlight_window(content: &str, range: std::ops::Range<usize>, matches: &[TermMatch]) -> String {
+    let mut result = String::with_capacity(range.len() + 16);
+    if range.start > 0 {
+        result.push_str("...");
     }
-    result.push_str(&window[cursor..]);
-
-    let mut prefix = String::new();
-    if window_start > 0 {
-        prefix.push_str("...");
+    let mut cursor = range.start;
+    let from = matches.partition_point(|m| m.start < range.start);
+    for m in matches[from..].iter().take_while(|m| m.end <= range.end) {
+        result.push_str(&content[cursor..m.start]);
+        result.push_str("**");
+        result.push_str(&content[m.start..m.end]);
+        result.push_str("**");
+        cursor = m.end;
     }
-    let mut suffix = String::new();
-    suffix.push_str("...");
-
-    format!("{}{}{}", prefix, result, suffix)
+    result.push_str(&content[cursor..range.end]);
+    if range.end < content.len() {
+        result.push_str("...");
+    }
+    result
 }
 
 #[cfg(test)]
@@ -210,5 +216,15 @@ mod tests {
         let terms: HashSet<String> = ["rust"].iter().map(|s| s.to_string()).collect();
         let snippet = generate_from_content(content, &terms);
         assert_eq!(snippet.total_matches, 0);
+    }
+
+    #[test]
+    fn keeps_original_case_and_whole_words() {
+        let terms = HashSet::from(["rust".to_string()]);
+        let text = format!("{}The Rust\n  Programming Language {}", "Alpha ".repeat(40), "Omega ".repeat(40));
+        let snippet = generate_from_content(&text, &terms).text;
+        assert!(snippet.contains("The **Rust** Programming Language"), "{snippet}");
+        assert!(snippet.starts_with("...Alpha ") && snippet.ends_with(" Omega..."), "{snippet}");
+        assert_eq!(generate_from_content("Rust", &terms).text, "**Rust**");
     }
 }

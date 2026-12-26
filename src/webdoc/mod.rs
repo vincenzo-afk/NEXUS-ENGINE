@@ -98,6 +98,14 @@ pub struct PolicyFlagRecord {
 }
 
 impl WebPageMeta {
+    /// `true` for hidden-service pages, which only open in Tor Browser.
+    pub fn is_onion(&self) -> bool {
+        self.url
+            .as_bytes()
+            .windows(6)
+            .any(|window| window.eq_ignore_ascii_case(b".onion"))
+    }
+
     /// Number of distinct pages linking to this one.
     pub fn in_degree(&self) -> usize {
         self.incoming.len()
@@ -113,7 +121,7 @@ impl WebPageMeta {
 /// lookup incremental re-crawls and link resolution need.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WebMetaStore {
-    meta: HashMap<DocId, WebPageMeta>,
+    meta: crate::index::compact::DocMap<WebPageMeta>,
     url_to_id: HashMap<String, DocId>,
 }
 
@@ -146,13 +154,7 @@ impl WebMetaStore {
 
     /// Looks up metadata by document ID.
     pub fn get(&self, doc_id: DocId) -> Option<&WebPageMeta> {
-        let result = self.meta.get(&doc_id);
-        debug!(
-            "WebMetaStore::get(doc_id={}) -> {}",
-            doc_id,
-            if result.is_some() { "hit" } else { "miss" }
-        );
-        result
+        self.meta.get(&doc_id)
     }
 
     /// Mutable lookup by document ID.

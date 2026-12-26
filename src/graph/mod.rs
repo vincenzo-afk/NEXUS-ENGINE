@@ -57,9 +57,9 @@ pub enum EntityKind {
 
 /// One occurrence of an entity in one source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Mention {
-    pub source_id: String,
-    pub timestamp_unix: i64,
+struct Mention {
+    source: u32,
+    timestamp_unix: i64,
 }
 
 /// One node in the knowledge graph: a canonical entity name plus every
@@ -68,7 +68,7 @@ pub struct Mention {
 pub struct Entity {
     pub name: String,
     pub kind: EntityKind,
-    pub mentions: Vec<Mention>,
+    mentions: Vec<Mention>,
 }
 
 impl Entity {
@@ -172,40 +172,57 @@ fn is_camel_case(s: &str) -> bool {
     has_lower && has_inner_upper && s.chars().all(|c| c.is_alphanumeric())
 }
 
-/// Builds and queries the graph across an entire corpus.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GraphBuilder {
-    entities: HashMap<String, Entity>,
-    /// `(entity_a, entity_b) -> co-occurrence count`, keyed with the
-    /// lexicographically smaller name first so each pair is stored once.
-    co_occurrence: HashMap<(String, String), u32>,
-    /// Only entities seen at least this many times across the corpus are
-    /// surfaced by [`GraphBuilder::top_entities`]/[`GraphBuilder::related_to`]
-    /// — a single-mention capitalized word is far more likely to be a
-    /// false positive than a real recurring entity of interest.
-    min_mentions_to_surface: usize,
-    /// Which co-occurrence pairs each `source_id` contributed, so
-    /// [`GraphBuilder::remove_source`] can retract exactly what a given
-    /// source added to `co_occurrence` without rescanning the whole
-    /// corpus. `ingest` adds at most one count per pair per source (the
-    /// per-document dedup in `ingest`), so this is the exact inverse.
-    #[serde(default)]
-    source_pairs: HashMap<String, HashSet<(String, String)>>,
+/// Each entity named in `text` once, sorted by name. Sorting makes the
+/// co-occurrence cap reproducible for the same source.
+pub fn distinct_entities(text: &str) -> Vec<(String, EntityKind)> {
+    let mut entities = extract_entities(text);
+    entities.sort_unstable();
+    entities.dedup_by(|a, b| a.0 == b.0);
+    entities
 }
 
-impl Default for GraphBuilder {
-    fn default() -> Self {
-        GraphBuilder {
-            entities: HashMap::new(),
-            co_occurrence: HashMap::new(),
-            // Matches `new()` — a derived, zeroed `Default` would set
-            // this to `0`, silently making `top_entities`/`related_to`
-            // surface every single-mention false positive for any
-            // `GraphBuilder` that reaches this impl via
-            // `#[serde(default)]` (deserializing an index file from
-            // before this field existed) rather than `new()`.
-            min_mentions_to_surface: 2,
-            source_pairs: HashMap::new(),
+/// A document (or email, history entry, ...) that was ingested.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Source {
+    id: String,
+    /// Entities mentioned, as positions in `GraphBuilder::entities`. The
+    /// first [`MAX_ENTITIES_PER_SOURCE`] of them count as co-occurring.
+    entities: Vec<u32>,
+}
+
+/// Builds and queries the graph across an entire corpus.
+///
+/// Co-occurrence is not stored: it is counted when asked for, from the
+/// entities each source mentions. That makes the graph's size linear in the
+/// number of mentions rather than in the number of entity pairs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct GraphBuilder {
+    /// Slots listed in `free_entities` are unused.
+    entities: Vec<Entity>,
+    free_entities: Vec<u32>,
+    entity_ids: HashMap<String, u32>,
+    /// Slots listed in `free_sources` are unused.
+    sources: Vec<Source>,
+    free_sources: Vec<u32>,
+    source_ids: HashMap<String, u32>,
+}
+
+/// Only entities seen at least this many times across the corpus are
+/// surfaced by [`GraphBuilder::top_entities`]: a single-mention capitalized
+/// word is far more likely to be a false positive than a real recurring
+/// entity of interest.
+const MIN_MENTIONS_TO_SURFACE: usize = 2;
+
+/// Puts `value` in a free slot, or a new one, and returns its position.
+fn place<T>(items: &mut Vec<T>, free: &mut Vec<u32>, value: T) -> u32 {
+    match free.pop() {
+        Some(slot) => {
+            items[slot as usize] = value;
+            slot
+        }
+        None => {
+            items.push(value);
+            items.len() as u32 - 1
         }
     }
 }
@@ -223,49 +240,47 @@ impl GraphBuilder {
     /// first (or use [`GraphBuilder::reingest`]) if the source's
     /// previous mentions need to be replaced rather than added to.
     pub fn ingest(&mut self, source_id: &str, text: &str, timestamp_unix: i64) {
-        let mut mentions_here: Vec<(String, EntityKind)> = extract_entities(text)
-            .into_iter()
-            .collect::<HashSet<_>>() // de-dup within this one document
-            .into_iter()
-            .collect();
+        self.ingest_entities(source_id, distinct_entities(text), timestamp_unix);
+    }
 
-        // HashSet iteration is deliberately unspecified. Sorting gives the
-        // cap a deterministic, reproducible meaning and keeps the persisted
-        // graph stable across repeated indexing of the same source.
-        mentions_here.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        for (name, kind) in &mentions_here {
-            let entity = self.entities.entry(name.clone()).or_insert_with(|| Entity {
-                name: name.clone(),
-                kind: *kind,
-                mentions: Vec::new(),
-            });
-            entity.mentions.push(Mention {
-                source_id: source_id.to_string(),
-                timestamp_unix,
-            });
+    /// [`GraphBuilder::ingest`] for entities that were already extracted
+    /// with [`distinct_entities`].
+    pub fn ingest_entities(
+        &mut self,
+        source_id: &str,
+        entities: Vec<(String, EntityKind)>,
+        timestamp_unix: i64,
+    ) {
+        if entities.is_empty() {
+            return;
         }
-
-        let pairs_for_source = self.source_pairs.entry(source_id.to_string()).or_default();
-        let co_occurrence_entities = &mentions_here[..mentions_here.len().min(MAX_ENTITIES_PER_SOURCE)];
-        for i in 0..co_occurrence_entities.len() {
-            for j in (i + 1)..co_occurrence_entities.len() {
-                let (a, b) = (&co_occurrence_entities[i].0, &co_occurrence_entities[j].0);
-                let key = if a < b {
-                    (a.clone(), b.clone())
-                } else {
-                    (b.clone(), a.clone())
-                };
-                *self.co_occurrence.entry(key.clone()).or_insert(0) += 1;
-                pairs_for_source.insert(key);
+        let source = match self.source_ids.get(source_id) {
+            Some(&source) => source,
+            None => {
+                let new = Source { id: source_id.to_string(), entities: Vec::new() };
+                let source = place(&mut self.sources, &mut self.free_sources, new);
+                self.source_ids.insert(source_id.to_string(), source);
+                source
             }
+        };
+        for (name, kind) in entities {
+            let entity = match self.entity_ids.get(&name) {
+                Some(&entity) => entity,
+                None => {
+                    let new = Entity { name: name.clone(), kind, mentions: Vec::new() };
+                    let entity = place(&mut self.entities, &mut self.free_entities, new);
+                    self.entity_ids.insert(name, entity);
+                    entity
+                }
+            };
+            self.entities[entity as usize].mentions.push(Mention { source, timestamp_unix });
+            self.sources[source as usize].entities.push(entity);
         }
     }
 
-    /// Retracts every mention and co-occurrence count that
-    /// [`GraphBuilder::ingest`] previously recorded for `source_id`.
-    /// Entities left with no remaining mentions afterward are removed
-    /// entirely rather than kept around as empty nodes.
+    /// Retracts everything [`GraphBuilder::ingest`] previously recorded for
+    /// `source_id`. Entities left with no remaining mentions afterward are
+    /// removed entirely rather than kept around as empty nodes.
     ///
     /// This is what makes re-indexing an edited document correct: call
     /// `remove_source(&old_id)` (or just use [`GraphBuilder::reingest`])
@@ -273,22 +288,18 @@ impl GraphBuilder {
     /// document's previous content don't linger forever. Safe to call
     /// for a `source_id` that was never ingested — it's just a no-op.
     pub fn remove_source(&mut self, source_id: &str) {
-        self.entities.retain(|_, entity| {
-            entity.mentions.retain(|m| m.source_id != source_id);
-            !entity.mentions.is_empty()
-        });
-
-        if let Some(pairs) = self.source_pairs.remove(source_id) {
-            for key in pairs {
-                match self.co_occurrence.get_mut(&key) {
-                    Some(count) if *count > 1 => *count -= 1,
-                    Some(_) => {
-                        self.co_occurrence.remove(&key);
-                    }
-                    None => {}
-                }
+        let Some(source) = self.source_ids.remove(source_id) else { return };
+        for entity in std::mem::take(&mut self.sources[source as usize]).entities {
+            let node = &mut self.entities[entity as usize];
+            let had_mentions = !node.mentions.is_empty();
+            node.mentions.retain(|m| m.source != source);
+            // A source ingested twice lists the entity twice; free it once.
+            if had_mentions && node.mentions.is_empty() {
+                self.entity_ids.remove(&std::mem::take(&mut node.name));
+                self.free_entities.push(entity);
             }
         }
+        self.free_sources.push(source);
     }
 
     /// Replaces `source_id`'s contribution to the graph with a fresh
@@ -301,8 +312,17 @@ impl GraphBuilder {
         self.ingest(source_id, text, timestamp_unix);
     }
 
+    /// IDs of the sources that mention `entity`.
+    pub fn sources_of<'a>(&'a self, entity: &'a Entity) -> impl Iterator<Item = &'a str> {
+        entity.mentions.iter().map(|m| self.sources[m.source as usize].id.as_str())
+    }
+
+    fn live_entities(&self) -> impl Iterator<Item = &Entity> {
+        self.entities.iter().filter(|e| !e.mentions.is_empty())
+    }
+
     pub fn entity(&self, name: &str) -> Option<&Entity> {
-        self.entities.get(name)
+        self.entity_ids.get(name).map(|&id| &self.entities[id as usize])
     }
 
     /// Every entity whose name contains `needle` (case-insensitive
@@ -319,66 +339,73 @@ impl GraphBuilder {
             return Vec::new();
         }
         let needle_lower = needle.to_lowercase();
-        self.entities
-            .values()
+        self.live_entities()
             .filter(|e| e.name.to_lowercase().contains(&needle_lower))
             .collect()
     }
 
     /// Entities most frequently co-mentioned alongside `name`, sorted by
-    /// co-occurrence count descending — the graph-neighbor query.
+    /// co-occurrence count descending, then by name — the graph-neighbor
+    /// query.
     pub fn related_to(&self, name: &str, limit: usize) -> Vec<(String, u32)> {
-        let mut related: Vec<(String, u32)> = self
-            .co_occurrence
-            .iter()
-            .filter_map(|((a, b), count)| {
-                if a == name {
-                    Some((b.clone(), *count))
-                } else if b == name {
-                    Some((a.clone(), *count))
-                } else {
-                    None
+        let Some(&id) = self.entity_ids.get(name) else {
+            return Vec::new();
+        };
+        let mentioning: HashSet<u32> =
+            self.entities[id as usize].mentions.iter().map(|m| m.source).collect();
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for source in mentioning {
+            let entities = &self.sources[source as usize].entities;
+            let linked = &entities[..entities.len().min(MAX_ENTITIES_PER_SOURCE)];
+            if linked.contains(&id) {
+                for &other in linked.iter().filter(|&&other| other != id) {
+                    *counts.entry(other).or_insert(0) += 1;
                 }
-            })
+            }
+        }
+        let mut related: Vec<(&str, u32)> = counts
+            .into_iter()
+            .map(|(id, count)| (self.entities[id as usize].name.as_str(), count))
             .collect();
-        related.sort_by(|a, b| b.1.cmp(&a.1));
+        related.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         related.truncate(limit);
-        related
+        related.into_iter().map(|(name, count)| (name.to_string(), count)).collect()
     }
 
     /// "What did I encounter about X in [time range]" — every source ID
     /// that mentions `name` within `[from_unix, to_unix]`, most recent
     /// first.
     pub fn sources_mentioning(&self, name: &str, from_unix: i64, to_unix: i64) -> Vec<String> {
-        let Some(entity) = self.entities.get(name) else {
+        let Some(entity) = self.entity(name) else {
             return Vec::new();
         };
         let mut sources: Vec<(String, i64)> = entity
             .mentions
             .iter()
             .filter(|m| m.timestamp_unix >= from_unix && m.timestamp_unix <= to_unix)
-            .map(|m| (m.source_id.clone(), m.timestamp_unix))
+            .map(|m| (self.sources[m.source as usize].id.clone(), m.timestamp_unix))
             .collect();
         sources.sort_by(|a, b| b.1.cmp(&a.1));
         sources.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The most frequently mentioned entities corpus-wide, above
-    /// `min_mentions_to_surface` — useful as a "what/who comes up a lot
+    /// `MIN_MENTIONS_TO_SURFACE` — useful as a "what/who comes up a lot
     /// across your files" overview.
     pub fn top_entities(&self, limit: usize) -> Vec<&Entity> {
         let mut entities: Vec<&Entity> = self
-            .entities
-            .values()
-            .filter(|e| e.mention_count() >= self.min_mentions_to_surface)
+            .live_entities()
+            .filter(|e| e.mention_count() >= MIN_MENTIONS_TO_SURFACE)
             .collect();
-        entities.sort_by(|a, b| b.mention_count().cmp(&a.mention_count()));
+        entities.sort_by(|a, b| {
+            b.mention_count().cmp(&a.mention_count()).then_with(|| a.name.cmp(&b.name))
+        });
         entities.truncate(limit);
         entities
     }
 
     pub fn entity_count(&self) -> usize {
-        self.entities.len()
+        self.entity_ids.len()
     }
 }
 
@@ -591,9 +618,26 @@ mod tests {
         graph.ingest("generated-source", &text, 1);
 
         assert_eq!(graph.entity_count(), MAX_ENTITIES_PER_SOURCE * 4);
-        let pairs = graph.source_pairs.get("generated-source").expect("source pairs stored");
-        assert_eq!(pairs.len(), MAX_ENTITIES_PER_SOURCE * (MAX_ENTITIES_PER_SOURCE - 1) / 2);
+        // `identifier_0` sorts first, so it is linked to the rest of the cap.
+        let related = graph.related_to("identifier_0", usize::MAX);
+        assert_eq!(related.len(), MAX_ENTITIES_PER_SOURCE - 1);
         assert!(graph.entity("identifier_0").is_some());
         assert!(graph.entity(&format!("identifier_{}", MAX_ENTITIES_PER_SOURCE * 4 - 1)).is_some());
+    }
+
+    #[test]
+    fn slots_freed_by_removed_sources_are_reused_safely() {
+        let mut graph = GraphBuilder::new();
+        graph.ingest("a", "We met Sarah Chen and John Smith today.", 1);
+        graph.ingest("a", "We met Sarah Chen and John Smith today.", 1);
+        graph.ingest("b", "We met Sarah Chen once more.", 2);
+        graph.remove_source("a");
+        graph.ingest("c", "We met Grace Hopper and Alan Turing today.", 3);
+
+        assert_eq!(graph.entity_count(), 3);
+        assert!(graph.entity("John Smith").is_none());
+        let sarah = graph.entity("Sarah Chen").unwrap();
+        assert_eq!(graph.sources_of(sarah).collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(graph.related_to("Alan Turing", 5), vec![("Grace Hopper".to_string(), 1)]);
     }
 }

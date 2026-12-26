@@ -1,1370 +1,690 @@
 (function () {
   'use strict';
 
-  /* ========================================================================
-     State
-     ======================================================================== */
+  const PAGE_SIZE = 10;
+  const HISTORY_KEY = 'nexus_search_history';
+  const SAVED_KEY = 'nexus_saved_searches';
+  const MODES = { web: 'Search the web', local: 'Search your files', tor: 'Search onion pages' };
+  const ELSEWHERE = [
+    ['DuckDuckGo', 'https://duckduckgo.com/?q='],
+    ['Brave', 'https://search.brave.com/search?q='],
+    ['Bing', 'https://www.bing.com/search?q='],
+    ['Google', 'https://www.google.com/search?q='],
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const input = $('search-input');
+  const list = $('autocomplete-list');
+  const results = $('results-list');
+  const tabs = $('tabs');
+
   const state = {
     query: '',
-    results: [],
-    totalResults: 0,
+    mode: 'web',
     page: 1,
-    pageSize: 10,
-    hasMore: false,
-    loading: false,
+    results: [],
+    total: 0,
+    selected: -1,
     suggestions: [],
-    activeIndex: -1,
-    selectedIndex: -1,
-    autocompleteOpen: false,
-    filtersOpen: false,
-    shortcutsOpen: false,
-    debounceTimer: null,
-    abortController: null,
-    filters: {
-      filetype: '',
-      site: '',
-      date: '',
-    },
-    history: [],
-    saved: [],
-    historyOpen: false,
-    savedOpen: false,
-    searchMode: 'web',
+    active: -1,
+    // What the index holds; null until the server has said.
+    health: null,
   };
 
-  /* ========================================================================
-     DOM refs
-     ======================================================================== */
-  const $ = (id) => document.getElementById(id);
-  const $$ = (sel, ctx) => (ctx || document).querySelectorAll(sel);
-  const el = {
-    input: $('search-input'),
-    clear: $('search-clear'),
-    autocomplete: $('autocomplete-list'),
-    results: $('results-list'),
-    resultsSection: $('results-section'),
-    resultsStats: $('results-stats'),
-    pagination: $('pagination'),
-    prevPage: $('prev-page'),
-    nextPage: $('next-page'),
-    pageInfo: $('page-info'),
-    moreSection: $('more-section'),
-    showMore: $('show-more-btn'),
-    loadAll: $('load-all-btn'),
-    errorSection: $('error-section'),
-    errorMessage: $('error-message'),
-    retryBtn: $('retry-btn'),
-    emptySection: $('empty-section'),
-    emptyMessage: $('empty-message'),
-    themeToggle: $('theme-toggle'),
-    filterToggle: $('filter-toggle'),
-    filterPanel: $('filter-panel'),
-    filterFiletype: $('filter-filetype'),
-    filterSite: $('filter-site'),
-    filterDate: $('filter-date'),
-    filterApply: $('filter-apply'),
-    filterReset: $('filter-reset'),
-    shortcutsHelp: $('keyboard-shortcuts-help'),
-    shortcutsClose: $$('.shortcuts-close')[0],
-    hero: $$('.hero')[0],
-    placeholder: $('results-placeholder'),
-    historyToggle: $('history-toggle'),
-    historyPanel: $('history-panel'),
-    historyList: $('history-list'),
-    historyEmpty: $('history-empty'),
-    historyClear: $('history-clear'),
-    savedToggle: $('saved-toggle'),
-    savedPanel: $('saved-panel'),
-    savedList: $('saved-list'),
-    savedEmpty: $('saved-empty'),
-    savedAdd: $('saved-add'),
-    exportJsonBtn: $('export-json-btn'),
-    exportCsvBtn: $('export-csv-btn'),
-    modeToggle: $('mode-toggle'),
-    modeToggleIcon: $('mode-toggle-icon'),
-    modeToggleLabel: $('mode-toggle-label'),
-    localLockBadge: $('local-lock-badge'),
-    filetypeChips: $('filetype-chips'),
-    torWarningCard: $('tor-warning-card'),
-    onionModal: $('onion-confirm-modal'),
-    onionConfirmOk: $('onion-confirm-ok'),
-    onionConfirmCancel: $('onion-confirm-cancel'),
-  };
-
-  /* ========================================================================
-     Theme
-     ======================================================================== */
-  function getPreferredTheme() {
-    const stored = localStorage.getItem('nexus-theme');
-    if (stored === 'light' || stored === 'dark') return stored;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  /* ---------- Helpers ---------- */
+  function make(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
   }
 
-  function setTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('nexus-theme', theme);
+  function icon(path) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    shape.setAttribute('d', path);
+    svg.appendChild(shape);
+    return svg;
   }
+
+  // Storage can be unavailable (private windows, full disk); the page then
+  // simply forgets things when it closes.
+  function load(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; }
+  }
+  function store(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* see load() */ }
+  }
+
+  const isTouch = () => matchMedia('(pointer: coarse)').matches;
+
+  // Opening a file starts a program on the computer Nexus runs on. From a
+  // phone or another computer the file is shown in the browser instead.
+  const isServerDevice = () => ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
+  // Addresses come from crawled pages; never turn "javascript:" into a link.
+  const safeUrl = (url) => (/^https?:/i.test(url || '') ? url : '#');
+
+  /* ---------- Theme ---------- */
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="theme-color"]').content = theme === 'dark' ? '#15171c' : '#ffffff';
+  }
+  const systemDark = matchMedia('(prefers-color-scheme: dark)');
+  function preferredTheme() {
+    let chosen = null;
+    try { chosen = localStorage.getItem('nexus-theme'); } catch { /* see load() */ }
+    return chosen === 'light' || chosen === 'dark' ? chosen : systemDark.matches ? 'dark' : 'light';
+  }
+  applyTheme(preferredTheme());
+  systemDark.addEventListener('change', () => applyTheme(preferredTheme()));
 
   function toggleTheme() {
-    const current = document.documentElement.getAttribute('data-theme');
-    setTheme(current === 'dark' ? 'light' : 'dark');
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('nexus-theme', next); } catch { /* see load() */ }
+    applyTheme(next);
   }
 
-  setTheme(getPreferredTheme());
+  /* ---------- Address: everything needed to repeat a search ---------- */
+  function filters() {
+    return {
+      site: state.mode === 'local' ? '' : $('filter-site').value.trim(),
+      filetype: state.mode === 'local' ? $('filter-filetype').value : '',
+      date: $('filter-date').value,
+    };
+  }
 
-  /* ========================================================================
-     URL hash routing
-     ======================================================================== */
-  function parseHash() {
-    const hash = window.location.hash.slice(1);
-    if (!hash) return {};
-    try {
-      const params = new URLSearchParams(hash);
-      const q = params.get('q') || '';
-      const page = parseInt(params.get('p'), 10) || 1;
-      return { q, page };
-    } catch {
-      return {};
+  function writeAddress() {
+    const params = new URLSearchParams({ q: state.query });
+    if (state.mode !== 'web') params.set('m', state.mode);
+    if (state.page > 1) params.set('p', state.page);
+    for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
+    const target = '#' + params;
+    if (target !== location.hash) history.pushState(null, '', location.pathname + target);
+  }
+
+  function readAddress() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const query = params.get('q') || '';
+    input.value = query;
+    $('filter-site').value = params.get('site') || '';
+    $('filter-filetype').value = params.get('filetype') || '';
+    $('filter-date').value = params.get('date') || '';
+    showMode(params.get('m') || 'web');
+    showClearButton();
+    if (query) search({ page: parseInt(params.get('p'), 10) || 1, record: false });
+    else goHome();
+  }
+
+  function goHome() {
+    if (state.request) state.request.abort();
+    closeSuggestions();
+    Object.assign(state, { query: '', results: [], total: 0, page: 1, selected: -1 });
+    results.replaceChildren();
+    document.title = 'Nexus';
+    document.body.classList.remove('has-results');
+    if (location.hash) history.pushState(null, '', location.pathname);
+  }
+
+  /* ---------- What to search ---------- */
+  function showMode(mode) {
+    state.mode = MODES[mode] ? mode : 'web';
+    document.body.dataset.searchMode = state.mode;
+    input.placeholder = MODES[state.mode];
+    for (const tab of tabs.querySelectorAll('[data-mode]')) {
+      tab.setAttribute('aria-pressed', String(tab.dataset.mode === state.mode));
+      if (tab.dataset.mode === state.mode) tab.hidden = false;
     }
   }
 
-  function updateHash(q, page) {
-    const params = new URLSearchParams();
-    if (q) params.set('q', q);
+  // The other tabs appear only when there is something behind them.
+  function loadHealth() {
+    return fetch('/health').then((res) => res.json()).then((health) => {
+      state.health = health;
+      const files = health.documents - health.web_pages;
+      tabs.querySelector('[data-mode="local"]').hidden = files <= 0 && state.mode !== 'local';
+      tabs.querySelector('[data-mode="tor"]').hidden = !health.tor_configured && state.mode !== 'tor';
+    }).catch(() => {});
+  }
+
+  /* ---------- Search ---------- */
+  function search(options) {
+    const { page = 1, record = true } = options || {};
+    const query = input.value.trim();
+    closeSuggestions();
+    if (!query) return goHome();
+
+    state.query = query;
+    state.page = page;
+    state.selected = -1;
+    const params = new URLSearchParams({ q: query, n: PAGE_SIZE, mode: state.mode });
     if (page > 1) params.set('p', page);
-    const hash = params.toString();
-    const currentHash = window.location.hash.slice(1);
-    if (hash !== currentHash) {
-      window.location.hash = hash;
-    }
-  }
+    for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
+    const url = '/search?' + params;
 
-  function onHashChange() {
-    const { q, page } = parseHash();
-    if (q && q !== state.query) {
-      state.query = q;
-      state.page = page || 1;
-      el.input.value = q;
-      doSearch(true);
-    } else if (!q) {
-      resetToHome();
-    }
-  }
-
-  window.addEventListener('hashchange', onHashChange);
-
-  /* ========================================================================
-     Search
-     ======================================================================== */
-  function buildSearchUrl(query, page, filters) {
-    const params = new URLSearchParams();
-    params.set('q', query);
-    if (page > 1) params.set('p', page);
-    if (state.pageSize !== 10) params.set('n', state.pageSize);
-    if (filters.filetype) params.set('filetype', filters.filetype);
-    if (filters.site) params.set('site', filters.site);
-    if (filters.date) params.set('date', filters.date);
-    params.set('mode', state.searchMode);
-    return `/search?${params.toString()}`;
-  }
-
-  function buildSuggestUrl(prefix) {
-    const params = new URLSearchParams();
-    params.set('prefix', prefix);
-    return `/suggest?${params.toString()}`;
-  }
-
-  function doSearch(resetPage) {
-    if (resetPage) {
-      state.page = 1;
-      state.results = [];
-    }
-    state.query = el.input.value.trim();
-    if (!state.query) {
-      resetToHome();
+    // "!g cats" goes to another site. The server knows the full list; it
+    // answers with a redirect, which only a real navigation can follow.
+    if (/(^|\s)!\w+/.test(query)) {
+      location.href = url;
       return;
     }
 
-    if (state.abortController) {
-      state.abortController.abort();
-    }
-    state.abortController = new AbortController();
+    if (state.request) state.request.abort();
+    const request = new AbortController();
+    state.request = request;
 
-    state.loading = true;
-    state.selectedIndex = -1;
-    state.activeIndex = -1;
-    closeAutocomplete();
-    hideError();
-    hideEmpty();
-    showLoading();
-
-    const url = buildSearchUrl(state.query, state.page, state.filters);
-    updateHash(state.query, state.page);
-
-    // The canonical bang table lives server-side (single source of
-    // truth); this is just a client-side heuristic ("does the query
-    // contain a !word token") to decide whether to do a full page
-    // navigation instead of a fetch(). That distinction matters because
-    // a real bang redirects to an external, cross-origin site (Google,
-    // GitHub, etc.) with no CORS headers of its own — fetch() would
-    // reject trying to read that response, while a native browser
-    // navigation follows redirects transparently regardless of origin.
-    // An unrecognized "!word" that isn't actually a configured bang just
-    // falls through to the ordinary JSON search response, which a full
-    // navigation would render as raw text — a graceful-enough
-    // degradation for what should be a rare case.
-    if (/(^|\s)!\w+/.test(state.query)) {
-      window.location.href = url;
-      return;
-    }
-
-    fetch(url, {
-      signal: state.abortController.signal,
-      headers: { 'Accept': 'application/json' },
-    })
-      .then(function (res) {
-        if (!res.ok) throw new Error('Search request failed');
-        return res.json();
-      })
-      .then(function (data) {
-        state.totalResults = data.total || 0;
-        state.hasMore = data.hasMore || false;
-        state.localCount = data.local_count || 0;
-        state.webCount = data.web_count || 0;
-
-        const newResults = data.results || [];
-        if (resetPage || state.page === 1) {
-          state.results = newResults;
-        } else {
-          state.results = state.results.concat(newResults);
-        }
-
-        renderResults();
-        state.loading = false;
-        state.abortController = null;
-        if (resetPage) {
-          recordHistory(state.query);
-        }
-      })
-      .catch(function (err) {
-        if (err.name === 'AbortError') return;
-        state.loading = false;
-        state.abortController = null;
-        showError(err.message || 'An error occurred while searching.');
-      });
-  }
-
-  /* ========================================================================
-     Autocomplete
-     ======================================================================== */
-  function fetchSuggestions(prefix) {
-    if (!prefix || prefix.length < 2) {
-      closeAutocomplete();
-      return;
-    }
-
-    if (state.suggestAbort) {
-      state.suggestAbort.abort();
-    }
-    state.suggestAbort = new AbortController();
-
-    fetch(buildSuggestUrl(prefix), {
-      signal: state.suggestAbort.signal,
-      headers: { 'Accept': 'application/json' },
-    })
-      .then(function (res) {
-        if (!res.ok) return [];
-        return res.json();
-      })
-      .then(function (data) {
-        if (state.suggestAbort && state.suggestAbort.signal.aborted) return;
-        state.suggestions = (data.suggestions || data || []);
-        renderAutocomplete();
-      })
-      .catch(function () {});
-  }
-
-  function renderAutocomplete() {
-    const list = el.autocomplete;
-    list.innerHTML = '';
-    if (!state.suggestions.length) {
-      closeAutocomplete();
-      return;
-    }
-
-    state.suggestions.forEach(function (s, i) {
-      const li = document.createElement('li');
-      li.className = 'autocomplete-item';
-      li.setAttribute('role', 'option');
-      li.setAttribute('aria-selected', 'false');
-      li.dataset.index = i;
-
-      const iconSpan = document.createElement('span');
-      iconSpan.className = 'autocomplete-item-icon';
-      iconSpan.innerHTML =
-        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
-
-      const textSpan = document.createElement('span');
-      textSpan.className = 'autocomplete-item-text';
-      textSpan.textContent = s;
-
-      li.appendChild(iconSpan);
-      li.appendChild(textSpan);
-
-      li.addEventListener('mousedown', function (e) {
-        e.preventDefault();
-        selectSuggestion(i);
-      });
-
-      list.appendChild(li);
-    });
-
-    el.input.setAttribute('aria-expanded', 'true');
-    list.hidden = false;
-    state.autocompleteOpen = true;
-  }
-
-  function closeAutocomplete() {
-    el.autocomplete.hidden = true;
-    el.autocomplete.innerHTML = '';
-    el.input.setAttribute('aria-expanded', 'false');
-    el.input.setAttribute('aria-activedescendant', '');
-    state.autocompleteOpen = false;
-    state.suggestions = [];
-  }
-
-  function selectSuggestion(index) {
-    const suggestion = state.suggestions[index];
-    if (!suggestion) return;
-    el.input.value = suggestion;
-    closeAutocomplete();
-    doSearch(true);
-  }
-
-  /* ========================================================================
-     Autocomplete keyboard navigation
-     ======================================================================== */
-  function navigateAutocomplete(direction) {
-    const items = $$('.autocomplete-item', el.autocomplete);
-    if (!items.length) return;
-
-    let idx = state.activeIndex;
-    items.forEach(function (item) {
-      item.classList.remove('active');
-      item.setAttribute('aria-selected', 'false');
-    });
-
-    if (direction === 'down') {
-      idx = idx < items.length - 1 ? idx + 1 : 0;
-    } else {
-      idx = idx > 0 ? idx - 1 : items.length - 1;
-    }
-
-    state.activeIndex = idx;
-    items[idx].classList.add('active');
-    items[idx].setAttribute('aria-selected', 'true');
-    items[idx].scrollIntoView({ block: 'nearest' });
-
-    el.input.setAttribute('aria-activedescendant', '');
-    el.input.setAttribute('aria-expanded', 'true');
-  }
-
-  function openSuggestion() {
-    if (state.activeIndex >= 0 && state.suggestions[state.activeIndex]) {
-      selectSuggestion(state.activeIndex);
-      return true;
-    }
-    return false;
-  }
-
-  /* ========================================================================
-     Highlight matches
-     ======================================================================== */
-  function highlightText(text, query) {
-    if (!text || !query) return escapeHtml(text);
-    const escaped = escapeHtml(text);
-    const words = query.trim().split(/\s+/).filter(Boolean);
-    let result = escaped;
-    words.forEach(function (word) {
-      const safe = escapeHtml(word).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (!safe) return;
-      const regex = new RegExp('(' + safe + ')', 'gi');
-      result = result.replace(regex, '<mark>$1</mark>');
-    });
-    return result;
-  }
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    var div = document.createElement('div');
-    div.appendChild(document.createTextNode(str));
-    return div.innerHTML;
-  }
-
-  /* ========================================================================
-     Render results
-     ======================================================================== */
-  function renderResults() {
-    hideLoading();
-    hideEmpty();
-    hideError();
-
-    if (!state.results.length) {
-      showEmpty('No results found for "' + state.query + '". Try different keywords or remove filters.');
-      el.resultsSection.hidden = false;
-      el.pagination.hidden = true;
-      el.moreSection.hidden = true;
-      el.loadAll.hidden = true;
-      el.exportJsonBtn.hidden = true;
-      el.exportCsvBtn.hidden = true;
-      el.resultsStats.textContent = '';
-      document.body.classList.add('has-results');
-      return;
-    }
-
-    el.resultsSection.hidden = false;
+    document.title = query + ' - Nexus';
     document.body.classList.add('has-results');
+    $('filter-toggle').classList.toggle('in-use', Object.values(filters()).some(Boolean));
+    $('empty-section').hidden = true;
+    $('error-section').hidden = true;
+    $('results-section').hidden = false;
+    results.setAttribute('aria-busy', 'true');
+    if (!state.results.length) showSkeleton();
+    writeAddress();
 
-    const list = el.results;
-    list.innerHTML = '';
-    list.setAttribute('role', 'list');
-
-    const startingRank = (state.page - 1) * state.pageSize + 1;
-
-    state.results.forEach(function (result, i) {
-      const card = document.createElement('article');
-      card.className = 'result-card';
-      if (result.is_onion) card.classList.add('result-card-onion');
-      card.setAttribute('role', 'listitem');
-      card.dataset.index = i;
-
-      const urlDiv = document.createElement('div');
-      urlDiv.className = 'result-url';
-
-      if (state.searchMode === 'both') {
-        const badge = document.createElement('span');
-        badge.className = 'result-source-badge';
-        badge.textContent = result.is_web ? '\u{1F310}' : '\u{1F4BB}';
-        badge.title = result.is_web ? 'Web result' : 'Local file';
-        urlDiv.appendChild(badge);
-      }
-
-      if (result.is_web && result.favicon) {
-        const favicon = document.createElement('img');
-        favicon.className = 'result-favicon';
-        favicon.src = result.favicon;
-        favicon.alt = '';
-        favicon.loading = 'lazy';
-        urlDiv.appendChild(favicon);
-      }
-
-      const urlText = document.createElement('span');
-      urlText.innerHTML =
-        '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>' +
-        escapeHtml(result.domain || result.url || '');
-      urlDiv.appendChild(urlText);
-
-      const titleDiv = document.createElement('div');
-      titleDiv.className = 'result-title';
-      titleDiv.innerHTML = highlightText(result.title || result.url, state.query);
-
-      const snippetDiv = document.createElement('div');
-      snippetDiv.className = 'result-snippet';
-      snippetDiv.innerHTML = highlightText(result.snippet || '', state.query);
-
-      const metaDiv = document.createElement('div');
-      metaDiv.className = 'result-meta';
-      const parts = [];
-      if (result.size) parts.push(escapeHtml(result.size));
-      if (result.date) parts.push(escapeHtml(result.date));
-      if (result.filetype) parts.push(escapeHtml(result.filetype.toUpperCase()));
-      metaDiv.textContent = parts.join(' \u00B7 ');
-
-      card.appendChild(urlDiv);
-      card.appendChild(titleDiv);
-
-      if (!result.is_web && result.path) {
-        const breadcrumb = document.createElement('div');
-        breadcrumb.className = 'result-breadcrumb';
-        breadcrumb.textContent = '\u{1F512} ' + result.path;
-        card.appendChild(breadcrumb);
-      }
-
-      card.appendChild(snippetDiv);
-      if (parts.length) card.appendChild(metaDiv);
-
-      const actions = document.createElement('div');
-      actions.className = 'result-actions';
-
-      if (result.is_web) {
-        const visitBtn = document.createElement('a');
-        visitBtn.className = 'result-action-btn result-action-visit';
-        visitBtn.textContent = 'Visit';
-        visitBtn.href = result.url;
-        visitBtn.target = '_blank';
-        visitBtn.rel = 'noopener noreferrer';
-        visitBtn.addEventListener('click', function (e) {
-          e.stopPropagation();
-          if (result.is_onion) {
-            e.preventDefault();
-            confirmOnionVisit(result.url);
-          }
-        });
-        actions.appendChild(visitBtn);
-
-        const cacheBtn = document.createElement('a');
-        cacheBtn.className = 'result-action-btn result-action-cache';
-        cacheBtn.textContent = 'Cache';
-        cacheBtn.href = '/view?url=' + encodeURIComponent(result.url);
-        cacheBtn.target = '_blank';
-        cacheBtn.rel = 'noopener noreferrer';
-        cacheBtn.addEventListener('click', function (e) { e.stopPropagation(); });
-        actions.appendChild(cacheBtn);
-      } else {
-        const openBtn = document.createElement('button');
-        openBtn.className = 'result-action-btn result-action-open';
-        openBtn.textContent = 'Open';
-        openBtn.type = 'button';
-        openBtn.addEventListener('click', function (e) {
-          e.stopPropagation();
-          openLocalFile(result.path);
-        });
-        actions.appendChild(openBtn);
-      }
-      card.appendChild(actions);
-
-      card.addEventListener('click', function () {
-        openResult(i);
+    fetch(url, { signal: request.signal, headers: { Accept: 'application/json' } })
+      .then((res) => res.json().catch(() => ({})).then((data) => {
+        if (!res.ok) throw new Error(data.error || 'The server returned an error.');
+        return data;
+      }))
+      .then((data) => {
+        if (request.signal.aborted) return;
+        state.results = data.results || [];
+        state.total = data.total || 0;
+        render(data);
+        if (record) remember(query);
+      })
+      .catch((error) => {
+        if (request.signal.aborted) return;
+        state.results = [];
+        results.replaceChildren();
+        $('results-section').hidden = true;
+        $('error-section').hidden = false;
+        $('error-message').textContent =
+          error instanceof TypeError ? 'Nexus is not running or cannot be reached.' : error.message;
       });
-
-      list.appendChild(card);
-    });
-
-    const total = state.totalResults || state.results.length;
-    const from = startingRank;
-    const to = startingRank + state.results.length - 1;
-    var statsText = 'About ' + total.toLocaleString() + ' results (' + from + '\u2013' + to + ').';
-    if (state.searchMode === 'both' && (state.localCount || state.webCount)) {
-      statsText += ' \u2014 ' + state.localCount + ' local \u00B7 ' + state.webCount + ' web';
-    }
-    el.resultsStats.textContent = statsText;
-
-    if (state.hasMore && state.results.length >= state.pageSize) {
-      el.moreSection.hidden = false;
-      el.loadAll.hidden = false;
-    } else {
-      el.moreSection.hidden = true;
-      el.loadAll.hidden = true;
-    }
-    el.exportJsonBtn.hidden = false;
-    el.exportCsvBtn.hidden = false;
-    el.pagination.hidden = true;
-    updatePagination();
-
-    focusInput();
   }
 
-  /* ========================================================================
-     Open result
-     ======================================================================== */
+  function showSkeleton() {
+    $('results-stats').textContent = '';
+    $('pagination').hidden = true;
+    results.replaceChildren(...Array.from({ length: 4 }, () => {
+      const block = make('div', 'skeleton');
+      block.append(make('i'), make('i'), make('i'));
+      return block;
+    }));
+  }
+
+  /* ---------- Results ---------- */
+  function render(data) {
+    results.removeAttribute('aria-busy');
+    results.replaceChildren(...state.results.map(renderResult));
+
+    const answer = data.instant_answer;
+    $('instant-answer').hidden = !answer;
+    $('instant-answer').textContent = answer ? answer.display : '';
+
+    const seconds = (data.took_ms || 0) / 1000;
+    const time = seconds < 0.001 ? 'under 0.001' : seconds.toFixed(3);
+    $('results-stats').textContent = state.results.length
+      ? (state.page > 1 ? 'Page ' + state.page + ' of ' : '') +
+        state.total.toLocaleString() + (state.total === 1 ? ' result' : ' results') + ' (' + time + ' seconds)'
+      : '';
+    $('export-csv-btn').hidden = $('export-json-btn').hidden = !state.results.length;
+    renderPages();
+    if (!state.results.length && !answer) renderEmpty();
+  }
+
+  function renderResult(result, index) {
+    const item = make('article', 'result');
+    item.setAttribute('role', 'listitem');
+
+    const link = make('a', 'result-link');
+    link.href = result.is_web ? safeUrl(result.url) : result.url;
+    link.rel = 'noopener noreferrer';
+    link.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      openResult(index);
+    });
+
+    const site = make('div', 'result-site');
+    const text = make('div', 'site-text');
+    if (result.is_web) {
+      const name = (result.domain || '').replace(/^www\./, '');
+      const mark = make('span', 'site-icon', (name[0] || '?').toUpperCase());
+      mark.style.setProperty('--hue', hueOf(name));
+      mark.setAttribute('aria-hidden', 'true');
+      text.append(make('span', 'site-name', name), make('span', 'site-path', breadcrumb(result.url)));
+      site.append(mark, text);
+    } else {
+      const type = (result.filetype || 'file').slice(0, 4).toUpperCase();
+      const mark = make('span', 'site-icon file-icon', type);
+      mark.style.setProperty('--hue', hueOf(type));
+      const parts = (result.path || '').replace(/^\\\\\?\\/, '').split(/[\\/]/).slice(0, -1);
+      text.append(make('span', 'site-name', parts[parts.length - 1] || 'File'), make('span', 'site-path', parts.join(' › ')));
+      site.append(mark, text);
+    }
+    const title = make('h2', 'result-title');
+    title.append(result.title || result.url);
+    link.append(site, title);
+    item.append(link);
+
+    if (result.snippet) {
+      const snippet = make('p', 'result-snippet');
+      appendMarked(snippet, result.snippet);
+      item.append(snippet);
+    }
+
+    const extra = make('p', 'result-extra');
+    if (result.is_web) {
+      const cached = make('a', '', 'Saved text');
+      cached.href = '/view?url=' + encodeURIComponent(result.url);
+      cached.target = '_blank';
+      cached.rel = 'noopener noreferrer';
+      extra.append(cached);
+    } else {
+      extra.textContent = [result.size, result.date].filter(Boolean).join(' · ');
+    }
+    item.append(extra);
+    return item;
+  }
+
+  // The server marks matching words as **word**.
+  function appendMarked(node, text) {
+    text.split(/\*\*(.+?)\*\*/).forEach((part, i) => {
+      if (part) node.append(i % 2 ? make('mark', '', part) : part);
+    });
+  }
+
+  function hueOf(text) {
+    let hash = 0;
+    for (const ch of text) hash = (hash * 31 + ch.codePointAt(0)) % 360;
+    return String(hash);
+  }
+
+  function breadcrumb(url) {
+    try {
+      const { host, pathname } = new URL(url);
+      const parts = pathname.split('/').filter(Boolean).map((part) => {
+        try { return decodeURIComponent(part); } catch { return part; }
+      });
+      return [host, ...parts].join(' › ');
+    } catch {
+      return url;
+    }
+  }
+
+  function renderPages() {
+    const nav = $('pagination');
+    const last = Math.ceil(state.total / PAGE_SIZE);
+    nav.replaceChildren();
+    nav.hidden = last <= 1;
+    if (last <= 1) return;
+    const add = (label, page, name) => {
+      const button = make('button', '', label);
+      button.type = 'button';
+      if (name) button.setAttribute('aria-label', name);
+      if (page === state.page && !name) button.setAttribute('aria-current', 'page');
+      button.addEventListener('click', () => {
+        search({ page, record: false });
+        scrollTo(0, 0);
+      });
+      nav.append(button);
+    };
+    if (state.page > 1) add('‹', state.page - 1, 'Previous page');
+    const first = Math.max(1, Math.min(state.page - 2, last - 4));
+    for (let page = first; page <= Math.min(last, first + 4); page++) add(String(page), page);
+    if (state.page < last) add('›', state.page + 1, 'Next page');
+  }
+
+  function renderEmpty() {
+    const noWebPages = state.mode === 'web' && state.health && state.health.web_pages === 0;
+    $('empty-section').hidden = false;
+    $('empty-title').textContent = noWebPages ? 'No web pages indexed yet' : 'Nothing found for “' + state.query + '”';
+    $('empty-message').textContent = noWebPages
+      ? 'Nexus searches the pages it has crawled itself. Add a site to get started:'
+      : 'Check the spelling, use fewer words, or clear the filters.';
+    $('empty-command').hidden = !noWebPages;
+    $('empty-command').textContent = 'nexus crawl https://example.com --max-pages 100';
+    $('elsewhere').hidden = state.mode !== 'web';
+    $('elsewhere-links').replaceChildren(...ELSEWHERE.map(([name, url]) => {
+      const link = make('a', '', name);
+      link.href = url + encodeURIComponent(state.query);
+      link.rel = 'noopener noreferrer';
+      return link;
+    }));
+  }
+
   function openResult(index, newTab) {
     const result = state.results[index];
     if (!result) return;
-    if (!result.is_web) {
-      openLocalFile(result.path);
+    if (result.is_onion) return confirmOnion(result.url);
+    if (!result.is_web && isServerDevice() && !newTab) {
+      fetch('/open?path=' + encodeURIComponent(result.path))
+        .then((res) => res.json().then((data) => { if (!res.ok) throw new Error(data.error); }))
+        .catch((error) => alert('Could not open this file: ' + error.message));
       return;
     }
-    if (result.is_onion) {
-      confirmOnionVisit(result.url);
-      return;
-    }
-    if (newTab) {
-      window.open(result.url, '_blank', 'noopener,noreferrer');
-    } else {
-      window.location.href = result.url;
-    }
+    const url = result.is_web ? safeUrl(result.url) : result.url;
+    if (newTab) open(url, '_blank', 'noopener,noreferrer');
+    else location.href = url;
   }
 
-  function openLocalFile(path) {
-    if (!path) return;
-    fetch('/open?path=' + encodeURIComponent(path))
-      .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
-      .then(function (result) {
-        if (!result.ok) {
-          window.alert('Could not open file: ' + (result.data && result.data.error ? result.data.error : 'unknown error'));
-        }
-      })
-      .catch(function () {
-        window.alert('Could not reach the server to open this file.');
+  let onionUrl = '';
+  function confirmOnion(url) {
+    onionUrl = safeUrl(url);
+    $('onion-confirm-modal').hidden = false;
+    $('onion-confirm-ok').focus();
+  }
+
+  function selectResult(step) {
+    const items = results.querySelectorAll('.result');
+    if (!items.length) return;
+    if (items[state.selected]) items[state.selected].classList.remove('active');
+    state.selected = (state.selected + step + items.length + (state.selected < 0 && step < 0 ? 1 : 0)) % items.length;
+    items[state.selected].classList.add('active');
+    items[state.selected].scrollIntoView({ block: 'nearest' });
+  }
+
+  /* ---------- Suggestions ---------- */
+  function closeSuggestions() {
+    clearTimeout(state.suggestTimer);
+    if (state.suggestRequest) state.suggestRequest.abort();
+    state.suggestions = [];
+    state.active = -1;
+    list.hidden = true;
+    list.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+
+  function fetchSuggestions() {
+    const typed = input.value.trim().toLowerCase();
+    // Earlier searches come first and need no round trip.
+    const recent = load(HISTORY_KEY, [])
+      .map((entry) => entry.query)
+      .filter((query) => query.toLowerCase().startsWith(typed) && query.toLowerCase() !== typed)
+      .slice(0, 3);
+    if (state.suggestRequest) state.suggestRequest.abort();
+    const request = new AbortController();
+    state.suggestRequest = request;
+    fetch('/suggest?' + new URLSearchParams({ prefix: typed, mode: state.mode }), { signal: request.signal })
+      .then((res) => (res.ok ? res.json() : []))
+      .catch(() => [])
+      .then((data) => {
+        if (request.signal.aborted) return;
+        const found = data.suggestions || data || [];
+        showSuggestions([...new Set([...recent, ...found.filter((word) => word !== typed)])].slice(0, 8), typed, recent.length);
       });
   }
 
-  var pendingOnionUrl = null;
-
-  function confirmOnionVisit(url) {
-    pendingOnionUrl = url;
-    el.onionModal.hidden = false;
-    el.onionConfirmOk.focus();
+  function showSuggestions(items, typed, recentCount) {
+    state.suggestions = items;
+    state.active = -1;
+    input.removeAttribute('aria-activedescendant');
+    list.replaceChildren(...items.map((text, i) => {
+      const item = make('li', 'suggestion');
+      item.id = 'suggestion-' + i;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', 'false');
+      item.append(icon(i < recentCount ? 'M12 7v5l3 3M3 12a9 9 0 1 0 3-6.7M3 4v4h4' : 'm20 20-4-4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z'));
+      // What is not typed yet stands out, as that is what you choose by.
+      const label = make('span');
+      if (text.toLowerCase().startsWith(typed)) label.append(text.slice(0, typed.length), make('b', '', text.slice(typed.length)));
+      else label.append(make('b', '', text));
+      item.append(label);
+      item.addEventListener('mousedown', (event) => {
+        event.preventDefault();
+        input.value = text;
+        search();
+        if (isTouch()) input.blur();
+      });
+      return item;
+    }));
+    list.hidden = !items.length;
+    input.setAttribute('aria-expanded', String(items.length > 0));
   }
 
-  function closeOnionModal() {
-    pendingOnionUrl = null;
-    el.onionModal.hidden = true;
-  }
-
-  /* ========================================================================
-     Pagination
-     ======================================================================== */
-  function updatePagination() {
-    const totalPages = Math.max(1, Math.ceil((state.totalResults || state.results.length) / state.pageSize));
-    el.pageInfo.textContent = 'Page ' + state.page + ' of ' + totalPages;
-    el.prevPage.disabled = state.page <= 1;
-    el.nextPage.disabled = state.page >= totalPages;
-
-    if (state.results.length > state.pageSize || totalPages > 1) {
-      el.pagination.hidden = false;
+  function selectSuggestion(step) {
+    const items = list.children;
+    if (items[state.active]) {
+      items[state.active].classList.remove('active');
+      items[state.active].setAttribute('aria-selected', 'false');
     }
+    state.active = (state.active + step + items.length + (state.active < 0 && step < 0 ? 1 : 0)) % items.length;
+    items[state.active].classList.add('active');
+    items[state.active].setAttribute('aria-selected', 'true');
+    items[state.active].scrollIntoView({ block: 'nearest' });
+    input.setAttribute('aria-activedescendant', items[state.active].id);
+    input.value = state.suggestions[state.active];
   }
 
-  function goToPage(delta) {
-    const totalPages = Math.max(1, Math.ceil((state.totalResults || state.results.length) / state.pageSize));
-    const newPage = Math.max(1, Math.min(totalPages, state.page + delta));
-    if (newPage === state.page) return;
-    state.page = newPage;
-    doSearch(true);
+  /* ---------- History and saved searches (kept in this browser only) ---------- */
+  function remember(query) {
+    const rest = load(HISTORY_KEY, []).filter((entry) => entry.query !== query);
+    store(HISTORY_KEY, [{ query, ts: Date.now() }, ...rest].slice(0, 50));
   }
 
-  function showMore() {
-    state.page += 1;
-    doSearch(false);
+  function renderMenu(key, listId, emptyId, label, run) {
+    const entries = load(key, []);
+    $(emptyId).hidden = entries.length > 0;
+    $(listId).replaceChildren(...entries.map((entry, i) => {
+      const row = make('li');
+      const open = make('button', 'menu-item', label(entry));
+      open.type = 'button';
+      open.addEventListener('click', () => { closeMenus(); run(entry); });
+      const remove = make('button', 'menu-remove', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove ' + label(entry));
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        store(key, entries.filter((_, j) => j !== i));
+        renderMenu(key, listId, emptyId, label, run);
+      });
+      row.append(open, remove);
+      return row;
+    }));
   }
 
-  function loadAllAtOnce() {
-    state.pageSize = 50;
-    state.page = 1;
-    doSearch(true);
-  }
+  const renderHistory = () => renderMenu(HISTORY_KEY, 'history-list', 'history-empty', (e) => e.query, (entry) => {
+    input.value = entry.query;
+    showClearButton();
+    search();
+  });
 
-  /* ========================================================================
-     Filters
-     ======================================================================== */
-  function toggleFilters() {
-    state.filtersOpen = !state.filtersOpen;
-    el.filterPanel.hidden = !state.filtersOpen;
-    el.filterToggle.setAttribute('aria-expanded', String(state.filtersOpen));
-  }
+  const renderSaved = () => renderMenu(SAVED_KEY, 'saved-list', 'saved-empty', (e) => e.name, (entry) => {
+    const saved = entry.filters || {};
+    input.value = entry.query;
+    showMode(entry.mode || 'web');
+    $('filter-site').value = saved.site || '';
+    $('filter-filetype').value = saved.filetype || '';
+    $('filter-date').value = saved.date || '';
+    showClearButton();
+    search();
+  });
 
-  function applyFilters() {
-    state.filters.filetype = el.filterFiletype.value;
-    state.filters.site = el.filterSite.value.trim();
-    state.filters.date = el.filterDate.value;
-    doSearch(true);
-  }
-
-  function resetFilters() {
-    el.filterFiletype.value = '';
-    el.filterSite.value = '';
-    el.filterDate.value = '';
-    state.filters.filetype = '';
-    state.filters.site = '';
-    state.filters.date = '';
-    doSearch(true);
-  }
-
-  /* ========================================================================
-     Search history (localStorage, client-side only)
-     ======================================================================== */
-  var HISTORY_KEY = 'nexus_search_history';
-  var SAVED_KEY = 'nexus_saved_searches';
-  var HISTORY_MAX = 50;
-
-  function loadHistory() {
-    try {
-      var raw = window.localStorage.getItem(HISTORY_KEY);
-      state.history = raw ? JSON.parse(raw) : [];
-    } catch (e) {
-      state.history = [];
-    }
-  }
-
-  function persistHistory() {
-    try {
-      window.localStorage.setItem(HISTORY_KEY, JSON.stringify(state.history));
-    } catch (e) {
-      // Storage may be unavailable (private browsing, quota exceeded, etc.);
-      // history just won't persist across reloads in that case.
-    }
-  }
-
-  function recordHistory(query) {
+  function saveCurrent() {
+    const query = input.value.trim();
     if (!query) return;
-    state.history = state.history.filter(function (h) { return h.query !== query; });
-    state.history.unshift({ query: query, ts: Date.now() });
-    if (state.history.length > HISTORY_MAX) {
-      state.history = state.history.slice(0, HISTORY_MAX);
-    }
-    persistHistory();
-    if (state.historyOpen) renderHistory();
-  }
-
-  function removeHistoryEntry(index) {
-    state.history.splice(index, 1);
-    persistHistory();
-    renderHistory();
-  }
-
-  function clearHistory() {
-    state.history = [];
-    persistHistory();
-    renderHistory();
-  }
-
-  function renderHistory() {
-    el.historyList.innerHTML = '';
-    el.historyEmpty.hidden = state.history.length > 0;
-
-    state.history.forEach(function (entry, i) {
-      var li = document.createElement('li');
-      li.className = 'dropdown-list-item';
-
-      var text = document.createElement('span');
-      text.className = 'dropdown-list-item-text';
-      text.textContent = entry.query;
-      text.addEventListener('click', function () {
-        el.input.value = entry.query;
-        state.query = entry.query;
-        closeHistoryPanel();
-        doSearch(true);
-      });
-
-      var remove = document.createElement('button');
-      remove.className = 'dropdown-list-item-remove';
-      remove.setAttribute('aria-label', 'Remove from history');
-      remove.textContent = '\u00D7';
-      remove.addEventListener('click', function (e) {
-        e.stopPropagation();
-        removeHistoryEntry(i);
-      });
-
-      li.appendChild(text);
-      li.appendChild(remove);
-      el.historyList.appendChild(li);
-    });
-  }
-
-  function toggleHistoryPanel() {
-    closeSavedPanel();
-    state.historyOpen = !state.historyOpen;
-    el.historyPanel.hidden = !state.historyOpen;
-    el.historyToggle.setAttribute('aria-expanded', String(state.historyOpen));
-    if (state.historyOpen) renderHistory();
-  }
-
-  function closeHistoryPanel() {
-    state.historyOpen = false;
-    el.historyPanel.hidden = true;
-    el.historyToggle.setAttribute('aria-expanded', 'false');
-  }
-
-  /* ========================================================================
-     Saved searches (localStorage, client-side only)
-     ======================================================================== */
-  function loadSaved() {
-    try {
-      var raw = window.localStorage.getItem(SAVED_KEY);
-      state.saved = raw ? JSON.parse(raw) : [];
-    } catch (e) {
-      state.saved = [];
-    }
-  }
-
-  function persistSaved() {
-    try {
-      window.localStorage.setItem(SAVED_KEY, JSON.stringify(state.saved));
-    } catch (e) {
-      // See persistHistory() — storage may be unavailable.
-    }
-  }
-
-  function addSavedSearch() {
-    var query = el.input.value.trim();
-    if (!query) {
-      window.alert('Type a search first, then click "Save current".');
-      return;
-    }
-    var name = window.prompt('Name this saved search:', query);
-    if (name === null) return; // user cancelled
-    name = name.trim() || query;
-
-    state.saved = state.saved.filter(function (s) { return s.name !== name; });
-    state.saved.unshift({
-      name: name,
-      query: query,
-      filters: {
-        filetype: state.filters.filetype,
-        site: state.filters.site,
-        date: state.filters.date,
-      },
-      ts: Date.now(),
-    });
-    persistSaved();
+    const rest = load(SAVED_KEY, []).filter((entry) => entry.name !== query);
+    store(SAVED_KEY, [{ name: query, query, mode: state.mode, filters: filters(), ts: Date.now() }, ...rest]);
     renderSaved();
   }
 
-  function loadSavedSearch(entry) {
-    el.input.value = entry.query;
-    state.query = entry.query;
-    if (entry.filters) {
-      state.filters.filetype = entry.filters.filetype || '';
-      state.filters.site = entry.filters.site || '';
-      state.filters.date = entry.filters.date || '';
-      if (el.filterFiletype) el.filterFiletype.value = state.filters.filetype;
-      if (el.filterSite) el.filterSite.value = state.filters.site;
-      if (el.filterDate) el.filterDate.value = state.filters.date;
+  const menus = [['history-toggle', 'history-panel', renderHistory], ['saved-toggle', 'saved-panel', renderSaved]];
+
+  function closeMenus() {
+    let closed = false;
+    for (const [toggle, panel] of menus) {
+      closed = closed || !$(panel).hidden;
+      $(panel).hidden = true;
+      $(toggle).setAttribute('aria-expanded', 'false');
     }
-    closeSavedPanel();
-    doSearch(true);
+    return closed;
   }
 
-  function removeSavedSearch(index) {
-    state.saved.splice(index, 1);
-    persistSaved();
-    renderSaved();
+  /* ---------- Export (this page of results) ---------- */
+  function download(extension, content, type) {
+    const link = make('a');
+    link.href = URL.createObjectURL(new Blob([content], { type }));
+    link.download = 'nexus-' + (state.query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'results') + '.' + extension;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
-  function renderSaved() {
-    el.savedList.innerHTML = '';
-    el.savedEmpty.hidden = state.saved.length > 0;
-
-    state.saved.forEach(function (entry, i) {
-      var li = document.createElement('li');
-      li.className = 'dropdown-list-item';
-
-      var text = document.createElement('span');
-      text.className = 'dropdown-list-item-text';
-      text.textContent = entry.name;
-      text.title = entry.query;
-      text.addEventListener('click', function () {
-        loadSavedSearch(entry);
-      });
-
-      var remove = document.createElement('button');
-      remove.className = 'dropdown-list-item-remove';
-      remove.setAttribute('aria-label', 'Remove saved search');
-      remove.textContent = '\u00D7';
-      remove.addEventListener('click', function (e) {
-        e.stopPropagation();
-        removeSavedSearch(i);
-      });
-
-      li.appendChild(text);
-      li.appendChild(remove);
-      el.savedList.appendChild(li);
-    });
-  }
-
-  function toggleSavedPanel() {
-    closeHistoryPanel();
-    state.savedOpen = !state.savedOpen;
-    el.savedPanel.hidden = !state.savedOpen;
-    el.savedToggle.setAttribute('aria-expanded', String(state.savedOpen));
-    if (state.savedOpen) renderSaved();
-  }
-
-  function closeSavedPanel() {
-    state.savedOpen = false;
-    el.savedPanel.hidden = true;
-    el.savedToggle.setAttribute('aria-expanded', 'false');
-  }
-
-  /* ========================================================================
-     Export results (client-side only; exports whatever is currently
-     loaded in state.results, i.e. what the user has actually seen)
-     ======================================================================== */
-  function triggerDownload(filename, content, mimeType) {
-    var blob = new Blob([content], { type: mimeType });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-  }
-
-  function exportResultsAsJson() {
-    if (!state.results.length) return;
-    var payload = {
-      query: state.query,
-      exportedAt: new Date().toISOString(),
-      count: state.results.length,
-      results: state.results,
+  function exportCsv() {
+    const columns = ['rank', 'title', 'url', 'snippet', 'size', 'date', 'filetype', 'score'];
+    const cell = (value) => {
+      let text = String(value ?? '');
+      // Page titles are untrusted; a spreadsheet would run "=..." as a formula.
+      if (typeof value === 'string' && /^[=+\-@\t\r]/.test(text)) text = "'" + text;
+      return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
     };
-    triggerDownload(
-      'nexus-results-' + slugify(state.query) + '.json',
-      JSON.stringify(payload, null, 2),
-      'application/json'
-    );
+    const rows = state.results.map((result) => columns.map((name) => cell(result[name])).join(','));
+    download('csv', [columns.join(','), ...rows].join('\r\n'), 'text/csv');
   }
 
-  function csvEscape(value) {
-    var str = value === undefined || value === null ? '' : String(value);
-    if (/[",\n]/.test(str)) {
-      str = '"' + str.replace(/"/g, '""') + '"';
-    }
-    return str;
-  }
-
-  function exportResultsAsCsv() {
-    if (!state.results.length) return;
-    var header = ['rank', 'title', 'url', 'snippet', 'size', 'date', 'filetype', 'score'];
-    var rows = [header.join(',')];
-    state.results.forEach(function (r, i) {
-      rows.push([
-        i + 1,
-        csvEscape(r.title || ''),
-        csvEscape(r.url || ''),
-        csvEscape(r.snippet || ''),
-        csvEscape(r.size || ''),
-        csvEscape(r.date || ''),
-        csvEscape(r.filetype || ''),
-        csvEscape(r.score !== undefined ? r.score : ''),
-      ].join(','));
-    });
-    triggerDownload(
-      'nexus-results-' + slugify(state.query) + '.csv',
-      rows.join('\r\n'),
-      'text/csv'
-    );
-  }
-
-  function slugify(str) {
-    return (str || 'export')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 40) || 'export';
-  }
-
-  /* ========================================================================
-     Search mode toggle (Local -> Web -> Hybrid -> Tor -> Local)
-     ======================================================================== */
-  var MODE_ORDER = ['local', 'web', 'both', 'tor'];
-  var MODE_META = {
-    local: { icon: '\u{1F4BB}', label: 'Local' },
-    web: { icon: '\u{1F310}', label: 'Web' },
-    both: { icon: '\u{1F500}', label: 'Hybrid' },
-    tor: { icon: '\u{1F9C5}', label: 'Tor' },
-  };
-
-  function cycleSearchMode() {
-    var currentIndex = MODE_ORDER.indexOf(state.searchMode);
-    var nextIndex = (currentIndex + 1) % MODE_ORDER.length;
-    setSearchMode(MODE_ORDER[nextIndex]);
-  }
-
-  function setSearchMode(mode) {
-    if (MODE_ORDER.indexOf(mode) === -1) mode = 'web';
-    state.searchMode = mode;
-    document.body.setAttribute('data-search-mode', mode);
-
-    el.modeToggle.classList.add('mode-switching');
-    setTimeout(function () {
-      var meta = MODE_META[mode];
-      el.modeToggleIcon.textContent = meta.icon;
-      el.modeToggleLabel.textContent = meta.label;
-      el.modeToggle.setAttribute('aria-label', 'Search mode: ' + meta.label + '. Click to cycle modes.');
-      el.modeToggle.classList.remove('mode-switching');
-    }, 120);
-
-    el.filetypeChips.hidden = mode !== 'local';
-    el.localLockBadge.hidden = mode !== 'local';
-    el.torWarningCard.hidden = true; // re-evaluated after the next search, if mode is tor
-
-    if (mode === 'tor') {
-      checkTorAvailability();
-    }
-
-    // Re-run the current query instantly on mode change, rather than
-    // waiting for the user to press Enter again.
-    if (state.query) {
-      doSearch(true);
-    }
-  }
-
-  function checkTorAvailability() {
-    fetch('/health')
-      .then(function (res) { return res.json(); })
-      .then(function (data) {
-        if (state.searchMode === 'tor' && data && data.tor_configured === false) {
-          el.torWarningCard.hidden = false;
-        }
-      })
-      .catch(function () {
-        // If /health is unreachable at all, don't guess about Tor
-        // specifically — only show the warning when the server
-        // explicitly says Tor isn't configured.
-      });
-  }
-
-  function onFiletypeChipClick(e) {
-    var chip = e.target.closest('.chip');
-    if (!chip) return;
-    $$('.chip', el.filetypeChips).forEach(function (c) { c.classList.remove('chip-active'); });
-    chip.classList.add('chip-active');
-    state.filters.filetype = chip.dataset.filetype || '';
-    if (el.filterFiletype) el.filterFiletype.value = state.filters.filetype.split(',')[0] || '';
-    doSearch(true);
-  }
-
-  /* ========================================================================
-     Loading / Error / Empty states
-     ======================================================================== */
-  function showLoading() {
-    hideError();
-    hideEmpty();
-    const placeholder = el.placeholder;
-    if (placeholder) {
-      placeholder.innerHTML =
-        '<div class="spinner" role="status"><span class="sr-only">Loading...</span></div>';
-      placeholder.hidden = false;
-    }
-    el.resultsSection.hidden = false;
-    el.results.innerHTML = '';
-    el.results.appendChild(el.placeholder);
-    el.pagination.hidden = true;
-    el.moreSection.hidden = true;
-    el.loadAll.hidden = true;
-    el.resultsStats.textContent = 'Searching\u2026';
-  }
-
-  function hideLoading() {
-    const placeholder = el.placeholder;
-    if (placeholder) {
-      placeholder.hidden = true;
-    }
-  }
-
-  function showError(msg) {
-    el.errorMessage.textContent = msg || 'Something went wrong. Please try again.';
-    el.errorSection.hidden = false;
-    el.resultsSection.hidden = true;
-    el.pagination.hidden = true;
-    el.moreSection.hidden = true;
-    el.loadAll.hidden = true;
-  }
-
-  function hideError() {
-    el.errorSection.hidden = true;
-  }
-
-  function showEmpty(msg) {
-    el.emptyMessage.textContent = msg || 'No results found.';
-    el.emptySection.hidden = false;
-    el.pagination.hidden = true;
-    el.moreSection.hidden = true;
-    el.loadAll.hidden = true;
-  }
-
-  function hideEmpty() {
-    el.emptySection.hidden = true;
-  }
-
-  function resetToHome() {
-    state.query = '';
-    state.results = [];
-    state.totalResults = 0;
-    state.page = 1;
-    state.hasMore = false;
-    state.loading = false;
-    state.selectedIndex = -1;
-    state.activeIndex = -1;
-    document.body.classList.remove('has-results');
-    el.resultsSection.hidden = true;
-    el.errorSection.hidden = true;
-    el.emptySection.hidden = true;
-    el.pagination.hidden = true;
-    el.moreSection.hidden = true;
-    el.loadAll.hidden = true;
-    el.exportJsonBtn.hidden = true;
-    el.exportCsvBtn.hidden = true;
-    el.results.innerHTML = '';
-    el.resultsStats.textContent = '';
-    if (window.location.hash) {
-      window.location.hash = '';
-    }
-  }
-
-  /* ========================================================================
-     UI helpers
-     ======================================================================== */
-  function focusInput() {
-    if (document.activeElement !== el.input) {
-      el.input.focus();
-    }
-  }
-
-  function clearSearch() {
-    el.input.value = '';
-    state.query = '';
-    closeAutocomplete();
-    resetToHome();
-    el.input.focus();
-  }
-
+  /* ---------- Events ---------- */
   function showClearButton() {
-    el.clear.hidden = !el.input.value.length;
+    $('search-clear').hidden = !input.value;
   }
 
-  /* ========================================================================
-     Keyboard navigation for results
-     ======================================================================== */
-  function navigateResults(direction) {
-    if (!state.results.length) return;
-    const cards = $$('.result-card');
-    if (!cards.length) return;
-
-    let idx = state.selectedIndex;
-    cards.forEach(function (c) { c.classList.remove('active'); });
-
-    if (direction === 'down') {
-      idx = idx < cards.length - 1 ? idx + 1 : 0;
-    } else {
-      idx = idx > 0 ? idx - 1 : cards.length - 1;
-    }
-
-    state.selectedIndex = idx;
-    cards[idx].classList.add('active');
-    cards[idx].scrollIntoView({ block: 'nearest' });
-
-    el.input.setAttribute('aria-activedescendant', '');
+  function toggleShortcuts(show) {
+    $('keyboard-shortcuts-help').hidden = !show;
+    if (show) $('shortcuts-close').focus();
   }
 
-  function openSelectedResult(newTab) {
-    if (state.selectedIndex >= 0 && state.results[state.selectedIndex]) {
-      openResult(state.selectedIndex, newTab);
-      return true;
-    }
-    return false;
-  }
-
-  /* ========================================================================
-     Event handlers
-     ======================================================================== */
-  function onSearchInput() {
-    const val = el.input.value;
-    state.query = val;
+  input.addEventListener('input', () => {
     showClearButton();
+    clearTimeout(state.suggestTimer);
+    if (input.value.trim()) state.suggestTimer = setTimeout(fetchSuggestions, 60);
+    else closeSuggestions();
+  });
 
-    if (state.debounceTimer) {
-      clearTimeout(state.debounceTimer);
-    }
-
-    if (val.trim().length >= 2) {
-      fetchSuggestions(val.trim());
-
-      state.debounceTimer = setTimeout(function () {
-        if (val.trim()) {
-          doSearch(true);
-        } else {
-          resetToHome();
-        }
-      }, 300);
-    } else {
-      closeAutocomplete();
-      if (!val) {
-        resetToHome();
-      }
-    }
-  }
-
-  function onSearchKeydown(e) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (state.autocompleteOpen) {
-        if (openSuggestion()) return;
-      }
-      closeAutocomplete();
-      doSearch(true);
-    } else if (e.key === 'Escape') {
-      if (state.autocompleteOpen) {
-        closeAutocomplete();
-      } else if (el.input.value) {
-        clearSearch();
-      }
-    } else if (e.key === 'ArrowDown') {
-      if (state.autocompleteOpen) {
-        e.preventDefault();
-        navigateAutocomplete('down');
-      } else {
-        e.preventDefault();
-        navigateResults('down');
-      }
-    } else if (e.key === 'ArrowUp') {
-      if (state.autocompleteOpen) {
-        e.preventDefault();
-        navigateAutocomplete('up');
-      } else {
-        e.preventDefault();
-        navigateResults('up');
-      }
-    }
-  }
-
-  function onGlobalKeydown(e) {
-    const tag = document.activeElement && document.activeElement.tagName;
-
-    if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
-      e.preventDefault();
-      el.input.focus();
-      el.input.select();
-      return;
-    }
-
-    if (e.key === '?' && !e.ctrlKey && !e.metaKey) {
-      e.preventDefault();
-      toggleShortcutsHelp();
-      return;
-    }
-
-    if (e.key === 'Escape') {
-      if (!el.onionModal.hidden) {
-        closeOnionModal();
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing) return; // choosing characters in an input method
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const unchanged = input.value.trim() === state.query;
+      if (state.selected >= 0 && unchanged && list.hidden) {
+        openResult(state.selected, event.ctrlKey || event.metaKey);
         return;
       }
-      if (state.shortcutsOpen) {
-        closeShortcutsHelp();
-        return;
-      }
-      if (state.historyOpen) {
-        closeHistoryPanel();
-        return;
-      }
-      if (state.savedOpen) {
-        closeSavedPanel();
-        return;
-      }
+      search();
+      if (isTouch()) input.blur(); // put the on-screen keyboard away
+    } else if (event.key === 'Escape') {
+      event.preventDefault(); // browsers would clear the box when only the list should close
+      if (!list.hidden) closeSuggestions();
+      else { input.value = ''; showClearButton(); }
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      (list.hidden ? selectResult : selectSuggestion)(event.key === 'ArrowDown' ? 1 : -1);
     }
+  });
+  input.addEventListener('blur', closeSuggestions);
 
-    if (e.ctrlKey && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
-      e.preventDefault();
-      toggleTheme();
-      return;
+  document.addEventListener('keydown', (event) => {
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if (event.key === '/' && !typing) {
+      event.preventDefault();
+      input.focus();
+      input.select();
+    } else if (event.key === '?' && !typing) {
+      toggleShortcuts(true);
+    } else if (event.key === 'Escape') {
+      toggleShortcuts(false);
+      $('onion-confirm-modal').hidden = true;
+      closeMenus();
     }
+  });
 
-    if (e.ctrlKey && e.key === 'Enter') {
-      if (document.activeElement === el.input && state.selectedIndex >= 0) {
-        e.preventDefault();
-        openSelectedResult(true);
-      }
-    }
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('.head-nav')) closeMenus();
+    if (event.target.classList.contains('modal')) event.target.hidden = true;
+  });
+
+  for (const [toggle, panel, renderPanel] of menus) {
+    $(toggle).addEventListener('click', () => {
+      const show = $(panel).hidden;
+      closeMenus();
+      $(panel).hidden = !show;
+      $(toggle).setAttribute('aria-expanded', String(show));
+      if (show) renderPanel();
+    });
   }
+  $('history-clear').addEventListener('click', () => { store(HISTORY_KEY, []); renderHistory(); });
+  $('saved-add').addEventListener('click', saveCurrent);
 
-  /* ========================================================================
-     Keyboard shortcuts help modal
-     ======================================================================== */
-  function toggleShortcutsHelp() {
-    state.shortcutsOpen = !state.shortcutsOpen;
-    el.shortcutsHelp.hidden = !state.shortcutsOpen;
-    if (state.shortcutsOpen) {
-      const btn = el.shortcutsHelp.querySelector('.shortcuts-close');
-      if (btn) btn.focus();
-    }
-  }
-
-  function closeShortcutsHelp() {
-    state.shortcutsOpen = false;
-    el.shortcutsHelp.hidden = true;
-    el.input.focus();
-  }
-
-  /* ========================================================================
-     Bootstrap
-     ======================================================================== */
-  function init() {
+  $('brand').addEventListener('click', (event) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    input.value = '';
     showClearButton();
-    loadHistory();
-    loadSaved();
+    showMode('web');
+    goHome();
+    if (!isTouch()) input.focus();
+  });
+  $('search-submit').addEventListener('click', () => search());
+  $('search-clear').addEventListener('click', () => {
+    input.value = '';
+    showClearButton();
+    closeSuggestions();
+    input.focus();
+  });
+  $('theme-toggle').addEventListener('click', toggleTheme);
+  $('retry-btn').addEventListener('click', () => search({ page: state.page, record: false }));
+  $('shortcuts-open').addEventListener('click', () => toggleShortcuts(true));
+  $('shortcuts-close').addEventListener('click', () => toggleShortcuts(false));
+  $('onion-confirm-cancel').addEventListener('click', () => { $('onion-confirm-modal').hidden = true; });
+  $('onion-confirm-ok').addEventListener('click', () => {
+    $('onion-confirm-modal').hidden = true;
+    open(onionUrl, '_blank', 'noopener,noreferrer');
+  });
 
-    document.body.setAttribute('data-search-mode', state.searchMode);
-    var initialMeta = MODE_META[state.searchMode];
-    el.modeToggleIcon.textContent = initialMeta.icon;
-    el.modeToggleLabel.textContent = initialMeta.label;
-    el.localLockBadge.hidden = state.searchMode !== 'local';
-    el.modeToggle.addEventListener('click', cycleSearchMode);
-    el.filetypeChips.addEventListener('click', onFiletypeChipClick);
-    el.onionConfirmOk.addEventListener('click', function () {
-      var url = pendingOnionUrl;
-      closeOnionModal();
-      if (url) window.open(url, '_blank', 'noopener,noreferrer');
-    });
-    el.onionConfirmCancel.addEventListener('click', closeOnionModal);
-    var onionOverlay = el.onionModal.querySelector('.shortcuts-overlay');
-    if (onionOverlay) onionOverlay.addEventListener('click', closeOnionModal);
-
-    el.input.addEventListener('input', onSearchInput);
-    el.input.addEventListener('keydown', onSearchKeydown);
-    document.addEventListener('keydown', onGlobalKeydown);
-
-    el.clear.addEventListener('click', clearSearch);
-    el.themeToggle.addEventListener('click', toggleTheme);
-    el.filterToggle.addEventListener('click', toggleFilters);
-    el.filterApply.addEventListener('click', applyFilters);
-    el.filterReset.addEventListener('click', resetFilters);
-
-    el.historyToggle.addEventListener('click', toggleHistoryPanel);
-    el.historyClear.addEventListener('click', clearHistory);
-    el.savedToggle.addEventListener('click', toggleSavedPanel);
-    el.savedAdd.addEventListener('click', addSavedSearch);
-    el.exportJsonBtn.addEventListener('click', exportResultsAsJson);
-    el.exportCsvBtn.addEventListener('click', exportResultsAsCsv);
-
-    document.addEventListener('click', function (e) {
-      if (state.historyOpen && !el.historyPanel.contains(e.target) && e.target !== el.historyToggle && !el.historyToggle.contains(e.target)) {
-        closeHistoryPanel();
-      }
-      if (state.savedOpen && !el.savedPanel.contains(e.target) && e.target !== el.savedToggle && !el.savedToggle.contains(e.target)) {
-        closeSavedPanel();
-      }
-    });
-
-    el.prevPage.addEventListener('click', function () { goToPage(-1); });
-    el.nextPage.addEventListener('click', function () { goToPage(1); });
-    el.showMore.addEventListener('click', showMore);
-    el.loadAll.addEventListener('click', loadAllAtOnce);
-    el.retryBtn.addEventListener('click', function () { doSearch(true); });
-
-    el.shortcutsClose.addEventListener('click', closeShortcutsHelp);
-    el.shortcutsHelp.addEventListener('click', function (e) {
-      if (e.target.classList.contains('shortcuts-overlay')) {
-        closeShortcutsHelp();
-      }
-    });
-
-    el.shortcutsHelp.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') {
-        closeShortcutsHelp();
-      }
-    });
-
-    {
-      const { q, page } = parseHash();
-      if (q) {
-        state.query = q;
-        state.page = page || 1;
-        el.input.value = q;
-        doSearch(true);
-      }
-    }
-
-    el.input.focus();
+  tabs.addEventListener('click', (event) => {
+    const mode = event.target.dataset.mode;
+    if (!mode || mode === state.mode) return;
+    showMode(mode);
+    state.results = [];
+    search({ record: false });
+  });
+  $('filter-toggle').addEventListener('click', () => {
+    const show = $('filter-panel').hidden;
+    $('filter-panel').hidden = !show;
+    $('filter-toggle').setAttribute('aria-expanded', String(show));
+  });
+  for (const id of ['filter-site', 'filter-filetype', 'filter-date']) {
+    $(id).addEventListener('change', () => search({ record: false }));
   }
+  $('filter-reset').addEventListener('click', () => {
+    $('filter-site').value = $('filter-filetype').value = $('filter-date').value = '';
+    search({ record: false });
+  });
+  $('export-csv-btn').addEventListener('click', exportCsv);
+  $('export-json-btn').addEventListener('click', () => {
+    download('json', JSON.stringify({ query: state.query, results: state.results }, null, 2), 'application/json');
+  });
+  window.addEventListener('popstate', readAddress);
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  /* ---------- Start ---------- */
+  // Browser address-bar searches and text shared to the installed app arrive
+  // as "/?q=...".
+  const shared = new URLSearchParams(location.search);
+  const sharedQuery = shared.get('q') || shared.get('title') || shared.get('url');
+  if (sharedQuery) history.replaceState(null, '', '/#' + new URLSearchParams({ q: sharedQuery }));
+
+  // A search that finds nothing needs to know why, so ask first.
+  if (location.hash.length > 1) loadHealth().then(readAddress);
+  else { readAddress(); loadHealth(); }
+  // On a phone, focusing would open the keyboard over the page.
+  if (!isTouch() && !location.hash) input.focus();
+
+  if ('serviceWorker' in navigator) {
+    // Only possible over HTTPS or on localhost; everything else works without.
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
-
 })();

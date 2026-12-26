@@ -11,8 +11,12 @@ use unicode_normalization::UnicodeNormalization;
 /// Normalizes a string for indexing or querying: NFKC normalization
 /// followed by lowercasing.
 pub fn normalize(input: &str) -> String {
+    // ASCII is already in NFKC form, so only the case can change.
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
     let result = input.nfkc().collect::<String>().to_lowercase();
-    trace!("normalized: '{}' -> '{}'", input, result);
+    trace!("normalized {} bytes -> {} bytes", input.len(), result.len());
     result
 }
 

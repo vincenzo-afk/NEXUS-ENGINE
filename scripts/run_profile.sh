@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="/home/ubuntu/NEXUS-ENGINE"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$REPO/target/release/nexus"
-OUT_DIR="${1:-/home/ubuntu/nexus_test/profile-$(date -u +%Y%m%dT%H%M%SZ)}"
+OUT_DIR="${1:-${TMPDIR:-/tmp}/nexus-profile-$(date -u +%Y%m%dT%H%M%SZ)}"
 PORT="${NEXUS_PROFILE_PORT:-18331}"
 
 mkdir -p "$OUT_DIR"/{metrics,logs,xdg-data,xdg-config,xdg-cache,corpus-small,corpus-large}

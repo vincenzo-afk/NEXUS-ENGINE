@@ -84,6 +84,12 @@ pub fn apply_event(index: &mut Index, config: &Config, event: &Event) -> Option<
 /// are silently skipped.
 fn reindex_path(index: &mut Index, config: &Config, path: &Path) -> Option<String> {
     debug!("reindex_path: {}", path.display());
+    // Renames arrive as modifications of both names; the old one is gone.
+    if !path.exists() {
+        return index
+            .remove_by_path(path)
+            .then(|| format!("removed: {}", path.display()));
+    }
     if !path.is_file() || !is_supported(path) {
         debug!("  skipped (not a supported file)");
         return None;

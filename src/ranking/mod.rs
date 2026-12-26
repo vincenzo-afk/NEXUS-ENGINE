@@ -16,8 +16,9 @@ pub mod tfidf;
 use log::debug;
 
 use crate::config::RankingConfig;
-use crate::document::DocId;
+use crate::document::{DocId, DocumentMetadata};
 use crate::index::Index;
+use crate::webdoc::WebPageMeta;
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -205,11 +206,8 @@ pub struct MatchInfo {
     pub url_match: bool,
 }
 
-/// Scores a single document against the query, given precomputed per-term
-/// document frequencies (for IDF) and match info. Looks up PageRank,
-/// domain, and click-history signals from `index.web` and `clicks`
-/// automatically; both are simply absent (and thus neutral) for
-/// filesystem-only documents.
+/// Scores a single document against the query. Convenience wrapper around
+/// [`Scorer`] for callers that have one document rather than a result set.
 pub fn score_document(
     index: &Index,
     doc_id: DocId,
@@ -218,126 +216,157 @@ pub fn score_document(
     now_unix: i64,
     clicks: Option<&crate::clicks::ClickLog>,
 ) -> Option<ScoreExplanation> {
+    let scorer = Scorer::new(index, config, now_unix, clicks);
     let metadata = index.store.get(doc_id)?;
-    let doc_length = metadata.token_count.max(1) as f32;
-    let avg_doc_length = index.inverted.average_document_length().max(1.0);
-    let total_docs = index.document_count().max(1) as f32;
-
-    let mut bm25_total = 0.0f32;
-    for (term, &tf) in &match_info.term_frequencies {
-        let df = index
-            .vocabulary
-            .get(term)
-            .and_then(|id| index.inverted.postings_for(id))
-            .map(|list| list.document_frequency())
-            .unwrap_or(0) as f32;
-
-        bm25_total += bm25::bm25_term_score(
-            tf as f32,
-            df,
-            total_docs,
-            doc_length,
-            avg_doc_length,
-            config.bm25_k1,
-            config.bm25_b,
-        );
-    }
-
-    let filename_boost = if match_info.filename_match {
-        config.filename_boost
-    } else {
-        1.0
-    };
-    let exact_match_boost = if match_info.exact_phrase_match {
-        config.exact_match_boost
-    } else {
-        1.0
-    };
-    let recency_boost = recency_multiplier(metadata.modified_unix, now_unix, config.recency_boost);
-    let url_match_boost = if match_info.url_match {
-        config.url_match_boost
-    } else {
-        1.0
-    };
-
-    let web_meta = index.web.get(doc_id);
-
-    // Safety hard-filter: a page flagged at crawl time with confidence at
-    // or above the configured threshold is excluded from results outright
-    // rather than merely down-ranked — see `RankingConfig::safety_block_threshold`.
-    if let Some(meta) = web_meta {
-        if let Some(flag) = &meta.policy_flag {
-            if flag.confidence >= config.safety_block_threshold {
-                debug!(
-                    "score doc_id={}: excluded, safety flag '{}' confidence={:.2} >= threshold={:.2}",
-                    doc_id, flag.category, flag.confidence, config.safety_block_threshold
-                );
-                return None;
-            }
-        }
-    }
-
-    let pagerank_boost = match web_meta {
-        Some(meta) => 1.0 + config.pagerank_weight * (meta.pagerank * total_docs).max(0.0),
-        None => 1.0,
-    };
-
-    let domain_quality_boost = match web_meta {
-        Some(meta) => {
-            if config.spam_domains.contains(&meta.domain) {
-                config.spam_domain_penalty
-            } else if config.trusted_domains.contains(&meta.domain) {
-                config.trusted_domain_boost
-            } else {
-                1.0
-            }
-        }
-        None => 1.0,
-    };
-
-    // Per-page spam penalty from `classify::spam::SpamClassifier`, distinct
-    // from `domain_quality_boost`'s manual per-domain list: this applies
-    // automatically to every crawled page based on its own content, not
-    // just pages on a domain someone already flagged.
-    let spam_score_boost = match web_meta {
-        Some(meta) => (1.0 - config.spam_score_weight * meta.spam_score).max(0.05),
-        None => 1.0,
-    };
-
-    let click_boost = match clicks {
-        Some(log) => 1.0 + config.click_weight * (1.0 + log.clicks_for(doc_id) as f32).ln(),
-        None => 1.0,
-    };
-
-    let final_score = bm25_total
-        * filename_boost
-        * exact_match_boost
-        * recency_boost
-        * pagerank_boost
-        * url_match_boost
-        * domain_quality_boost
-        * spam_score_boost
-        * click_boost;
-
-    debug!(
-        "score doc_id={}: bm25={:.4} filename={:.4} exact={:.4} recency={:.4} pagerank={:.4} url={:.4} domain={:.4} spam={:.4} click={:.4} final={:.4}",
-        doc_id, bm25_total, filename_boost, exact_match_boost, recency_boost,
-        pagerank_boost, url_match_boost, domain_quality_boost, spam_score_boost, click_boost, final_score
-    );
-
-    Some(ScoreExplanation {
-        bm25_score: bm25_total,
-        filename_boost,
-        exact_match_boost,
-        recency_boost,
-        pagerank_boost,
-        url_match_boost,
-        domain_quality_boost,
-        spam_score_boost,
-        click_boost,
-        vector_boost: 1.0,
-        final_score,
+    let length_norm = scorer.length_norm(metadata.token_count);
+    let bm25: f32 = match_info
+        .term_frequencies
+        .iter()
+        .map(|(term, &frequency)| {
+            let document_frequency = index
+                .vocabulary
+                .get(term)
+                .and_then(|id| index.inverted.postings_for(id))
+                .map_or(0, |list| list.document_frequency());
+            scorer.term_score(scorer.term_weight(document_frequency), frequency, length_norm)
+        })
+        .sum();
+    scorer.score(&Candidate {
+        doc_id,
+        metadata,
+        web: index.web.get(doc_id),
+        bm25,
+        filename_match: match_info.filename_match,
+        exact_phrase_match: match_info.exact_phrase_match,
+        url_match: match_info.url_match,
     })
+}
+
+/// A matching document and how it matched, ready to be scored.
+#[derive(Debug, Clone, Copy)]
+pub struct Candidate<'a> {
+    pub doc_id: DocId,
+    pub metadata: &'a DocumentMetadata,
+    /// Crawl metadata; `None` for filesystem documents, for which PageRank,
+    /// domain, and spam signals are neutral.
+    pub web: Option<&'a WebPageMeta>,
+    /// Sum of [`Scorer::term_score`] over the matched terms.
+    pub bm25: f32,
+    /// See the [`MatchInfo`] fields of the same names.
+    pub filename_match: bool,
+    pub exact_phrase_match: bool,
+    pub url_match: bool,
+}
+
+/// Scores documents for one query, with everything that does not depend on
+/// the document worked out up front.
+pub struct Scorer<'a> {
+    config: &'a RankingConfig,
+    clicks: Option<&'a crate::clicks::ClickLog>,
+    now_unix: i64,
+    total_documents: f32,
+    average_length: f32,
+}
+
+impl<'a> Scorer<'a> {
+    pub fn new(
+        index: &Index,
+        config: &'a RankingConfig,
+        now_unix: i64,
+        clicks: Option<&'a crate::clicks::ClickLog>,
+    ) -> Self {
+        Scorer {
+            config,
+            clicks,
+            now_unix,
+            total_documents: index.document_count().max(1) as f32,
+            average_length: index.inverted.average_document_length().max(1.0),
+        }
+    }
+
+    /// How much a term counts, by how rare it is. Compute once per term.
+    pub fn term_weight(&self, document_frequency: usize) -> f32 {
+        if document_frequency == 0 {
+            return 0.0;
+        }
+        bm25::idf(document_frequency as f32, self.total_documents) * (self.config.bm25_k1 + 1.0)
+    }
+
+    /// BM25's length normalization. Compute once per document.
+    pub fn length_norm(&self, token_count: u32) -> f32 {
+        let relative = token_count.max(1) as f32 / self.average_length;
+        self.config.bm25_k1 * (1.0 - self.config.bm25_b + self.config.bm25_b * relative)
+    }
+
+    /// One term's BM25 contribution; equal to [`bm25::bm25_term_score`].
+    pub fn term_score(&self, term_weight: f32, term_frequency: u32, length_norm: f32) -> f32 {
+        if term_frequency == 0 {
+            return 0.0;
+        }
+        let frequency = term_frequency as f32;
+        term_weight * frequency / (frequency + length_norm)
+    }
+
+    /// Combines BM25 with every other signal. `None` if the page was flagged
+    /// as unsafe with enough confidence to be excluded outright rather than
+    /// down-ranked (see [`RankingConfig::safety_block_threshold`]).
+    pub fn score(&self, candidate: &Candidate) -> Option<ScoreExplanation> {
+        let config = self.config;
+        let when = |applies: bool, boost: f32| if applies { boost } else { 1.0 };
+
+        let mut pagerank_boost = 1.0;
+        let mut domain_quality_boost = 1.0;
+        let mut spam_score_boost = 1.0;
+        if let Some(web) = candidate.web {
+            if let Some(flag) = &web.policy_flag {
+                if flag.confidence >= config.safety_block_threshold {
+                    debug!("doc_id={} excluded: flagged '{}'", candidate.doc_id, flag.category);
+                    return None;
+                }
+            }
+            pagerank_boost =
+                1.0 + config.pagerank_weight * (web.pagerank * self.total_documents).max(0.0);
+            if config.spam_domains.contains(&web.domain) {
+                domain_quality_boost = config.spam_domain_penalty;
+            } else if config.trusted_domains.contains(&web.domain) {
+                domain_quality_boost = config.trusted_domain_boost;
+            }
+            // Applies to every crawled page based on its own content, unlike
+            // the manual per-domain lists above.
+            spam_score_boost = (1.0 - config.spam_score_weight * web.spam_score).max(0.05);
+        }
+        let click_boost = self.clicks.map_or(1.0, |log| {
+            1.0 + config.click_weight * (1.0 + log.clicks_for(candidate.doc_id) as f32).ln()
+        });
+
+        let mut explanation = ScoreExplanation {
+            bm25_score: candidate.bm25,
+            filename_boost: when(candidate.filename_match, config.filename_boost),
+            exact_match_boost: when(candidate.exact_phrase_match, config.exact_match_boost),
+            recency_boost: recency_multiplier(
+                candidate.metadata.modified_unix,
+                self.now_unix,
+                config.recency_boost,
+            ),
+            pagerank_boost,
+            url_match_boost: when(candidate.url_match, config.url_match_boost),
+            domain_quality_boost,
+            spam_score_boost,
+            click_boost,
+            vector_boost: 1.0,
+            final_score: 0.0,
+        };
+        explanation.final_score = explanation.bm25_score
+            * explanation.filename_boost
+            * explanation.exact_match_boost
+            * explanation.recency_boost
+            * explanation.pagerank_boost
+            * explanation.url_match_boost
+            * explanation.domain_quality_boost
+            * explanation.spam_score_boost
+            * explanation.click_boost;
+        Some(explanation)
+    }
 }
 
 /// Computes a smooth recency multiplier in the range `(1.0, max_boost]`
@@ -356,7 +385,6 @@ mod integration_tests {
     use super::*;
     use crate::config::RankingConfig;
     use crate::document::{Document, DocumentMetadata};
-    use crate::webdoc::WebPageMeta;
     use std::path::PathBuf;
 
     fn base_index() -> Index {
@@ -527,5 +555,31 @@ mod integration_tests {
         let summary = explanation.summary_line();
         assert!(summary.contains("Title / filename match (+50%)"));
         assert!(summary.contains("Authority (PageRank) (+20%)"));
+    }
+
+    #[test]
+    fn precomputed_term_score_equals_the_textbook_formula() {
+        let mut index = base_index();
+        index_doc(&mut index, "/a", "rust rust parser");
+        index_doc(&mut index, "/b", "parser with several more words in it");
+        let config = RankingConfig::default();
+        let scorer = Scorer::new(&index, &config, 0, None);
+        for (frequency, document_frequency, length) in [(1, 1, 3), (7, 2, 40), (0, 1, 5), (3, 0, 5)] {
+            let expected = bm25::bm25_term_score(
+                frequency as f32,
+                document_frequency as f32,
+                2.0,
+                length as f32,
+                index.inverted.average_document_length(),
+                config.bm25_k1,
+                config.bm25_b,
+            );
+            let actual = scorer.term_score(
+                scorer.term_weight(document_frequency),
+                frequency,
+                scorer.length_norm(length),
+            );
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
     }
 }

@@ -8,4 +8,11 @@ mod tokenizer;
 
 pub use normalizer::normalize;
 pub use stopwords::is_stopword;
-pub use tokenizer::{tokenize, Token};
+pub use tokenizer::{tokenize, words, Token};
+
+/// Returns `true` if `term` can never appear in the index: a stop word, or
+/// something with no letters or digits. Requiring such a term to match would
+/// make an otherwise good query return nothing.
+pub fn is_unindexable(term: &str) -> bool {
+    is_stopword(term) || !term.chars().any(char::is_alphanumeric)
+}

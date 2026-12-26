@@ -2159,6 +2159,7 @@ dependencies = [
  "libc",
  "log",
  "mail-parser",
+ "memchr",
  "notify",
  "pdf-extract",
  "pulldown-cmark",

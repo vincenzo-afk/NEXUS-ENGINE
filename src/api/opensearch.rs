@@ -8,9 +8,9 @@ pub fn generate_opensearch_xml(base_url: &str) -> String {
   <Description>Privacy-first universal search engine</Description>
   <InputEncoding>UTF-8</InputEncoding>
   <OutputEncoding>UTF-8</OutputEncoding>
-  <Url type="text/html" method="get" template="{base}/search?q={{searchTerms}}"/>
+  <Url type="text/html" method="get" template="{base}/?q={{searchTerms}}"/>
   <Url type="application/x-suggestions+json" method="get" template="{base}/suggest?prefix={{searchTerms}}"/>
-  <Image height="16" width="16" type="image/x-icon">{base}/favicon.ico</Image>
+  <Image height="192" width="192" type="image/png">{base}/icon-192.png</Image>
   <Language>en-US</Language>
   <Attribution>Search results are private and not tracked</Attribution>
 </OpenSearchDescription>"#,
@@ -43,7 +43,7 @@ mod tests {
     #[test]
     fn contains_search_url_template() {
         let xml = generate_opensearch_xml("http://localhost:8080");
-        assert!(xml.contains("http://localhost:8080/search?q={searchTerms}"));
+        assert!(xml.contains("http://localhost:8080/?q={searchTerms}"));
     }
 
     #[test]
@@ -53,9 +53,9 @@ mod tests {
     }
 
     #[test]
-    fn contains_favicon_image() {
+    fn contains_icon() {
         let xml = generate_opensearch_xml("http://localhost:8080");
-        assert!(xml.contains("http://localhost:8080/favicon.ico"));
+        assert!(xml.contains("http://localhost:8080/icon-192.png"));
         assert!(xml.contains("<Image"));
     }
 
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn handles_trailing_slash() {
         let xml = generate_opensearch_xml("http://localhost:8080/");
-        assert!(xml.contains("http://localhost:8080/search?q={searchTerms}"));
+        assert!(xml.contains("http://localhost:8080/?q={searchTerms}"));
     }
 
     #[test]

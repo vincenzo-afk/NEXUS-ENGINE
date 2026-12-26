@@ -225,6 +225,49 @@ impl Default for HybridRanker {
 }
 
 impl HybridRanker {
+    /// The normalization step of [`HybridRanker::merge`] on its own: the
+    /// weighted z-score of each `(source, raw score)` pair, in input order.
+    pub fn normalize(&self, scores: &[(SourceKind, f32)]) -> Vec<f32> {
+        struct Group {
+            kind: SourceKind,
+            sum: f32,
+            squares: f32,
+            count: f32,
+        }
+        // There are only a few source kinds, so a linear search is enough.
+        let mut groups: Vec<Group> = Vec::new();
+        let group_of: Vec<usize> = scores
+            .iter()
+            .map(|&(kind, score)| {
+                let at = groups.iter().position(|g| g.kind == kind).unwrap_or_else(|| {
+                    groups.push(Group { kind, sum: 0.0, squares: 0.0, count: 0.0 });
+                    groups.len() - 1
+                });
+                groups[at].sum += score;
+                groups[at].count += 1.0;
+                at
+            })
+            .collect();
+        for (&at, &(_, score)) in group_of.iter().zip(scores) {
+            let group = &mut groups[at];
+            group.squares += (score - group.sum / group.count).powi(2);
+        }
+        let scales: Vec<(f32, f32)> = groups
+            .iter()
+            .map(|g| {
+                let deviation = (g.squares / g.count).sqrt();
+                let weight = self.source_weights.get(&g.kind).copied().unwrap_or(1.0);
+                let scale = if deviation > 1e-6 { weight / deviation } else { 0.0 };
+                (g.sum / g.count, scale)
+            })
+            .collect();
+        group_of
+            .iter()
+            .zip(scores)
+            .map(|(&at, &(_, score))| (score - scales[at].0) * scales[at].1)
+            .collect()
+    }
+
     /// Normalizes `candidates`' scores within each [`SourceKind`] group
     /// (z-score: `(x - mean) / stddev`, falling back to a flat `0.0` for
     /// a group with zero variance so a single-candidate or all-tied
@@ -232,41 +275,22 @@ impl HybridRanker {
     /// filters out anything `ctx` isn't permitted to see, and returns
     /// the rest sorted best-first.
     pub fn merge(&self, candidates: Vec<SourceCandidate>, ctx: &SearchContext) -> Vec<UnifiedEntity> {
-        let mut by_source: std::collections::HashMap<SourceKind, Vec<usize>> =
-            std::collections::HashMap::new();
-        for (i, c) in candidates.iter().enumerate() {
-            by_source.entry(c.source).or_default().push(i);
-        }
-
-        let mut normalized_scores = vec![0.0f32; candidates.len()];
-        for (_source, indices) in &by_source {
-            let scores: Vec<f32> = indices.iter().map(|&i| candidates[i].raw_score).collect();
-            let mean = scores.iter().sum::<f32>() / scores.len() as f32;
-            let variance =
-                scores.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / scores.len() as f32;
-            let stddev = variance.sqrt();
-            for &i in indices {
-                normalized_scores[i] = if stddev > 1e-6 {
-                    (candidates[i].raw_score - mean) / stddev
-                } else {
-                    0.0
-                };
-            }
-        }
+        let scores: Vec<(SourceKind, f32)> =
+            candidates.iter().map(|c| (c.source, c.raw_score)).collect();
+        let normalized_scores = self.normalize(&scores);
 
         let mut merged: Vec<UnifiedEntity> = candidates
             .into_iter()
             .enumerate()
             .filter(|(_, c)| c.acl.is_visible_to(ctx))
             .map(|(i, c)| {
-                let weight = self.source_weights.get(&c.source).copied().unwrap_or(1.0);
                 UnifiedEntity {
                     id: c.id,
                     source: c.source,
                     title: c.title,
                     snippet: c.snippet,
                     raw_score: c.raw_score,
-                    normalized_score: normalized_scores[i] * weight,
+                    normalized_score: normalized_scores[i],
                 }
             })
             .collect();

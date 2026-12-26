@@ -35,7 +35,7 @@
 
 use crate::index::Index;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use crate::index::compact::{Blob, DocMap};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -49,7 +49,107 @@ pub const VECTOR_DIM: usize = 256;
 /// so cosine similarity between two [`LexicalVector`]s reduces to a plain
 /// dot product.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "StoredVector", try_from = "StoredVector")]
 pub struct LexicalVector(pub Vec<f32>);
+
+/// On-disk form of a [`LexicalVector`]. A term-frequency vector is a set of
+/// small whole numbers scaled to unit length, so storing the whole numbers
+/// takes a quarter of the space and restores the same vector.
+#[derive(Serialize, Deserialize)]
+enum StoredVector {
+    Counts(Blob),
+    /// Little-endian floats, for vectors that are not scaled small integers.
+    Raw(Blob),
+}
+
+impl From<LexicalVector> for StoredVector {
+    fn from(vector: LexicalVector) -> Self {
+        let smallest = vector
+            .0
+            .iter()
+            .map(|x| x.abs())
+            .filter(|&x| x > 0.0)
+            .fold(f32::INFINITY, f32::min);
+        // The smallest entry may itself stand for 1, 2, 3... occurrences.
+        for unit in 1..=4 {
+            let scale = unit as f32 / smallest;
+            let counts: Vec<f32> = vector.0.iter().map(|x| (x * scale).round()).collect();
+            if counts.iter().any(|count| count.abs() > 127.0) {
+                break;
+            }
+            let restored = normalize_l2(LexicalVector(counts.clone()));
+            let same = |(a, b): (&f32, &f32)| (a - b).abs() <= 1e-6;
+            if restored.0.iter().zip(&vector.0).all(same) {
+                return StoredVector::Counts(Blob(counts.iter().map(|&c| c as i8 as u8).collect()));
+            }
+        }
+        StoredVector::Raw(Blob(vector.0.iter().flat_map(|x| x.to_le_bytes()).collect()))
+    }
+}
+
+impl TryFrom<StoredVector> for LexicalVector {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredVector) -> Result<Self, Self::Error> {
+        let vector = match stored {
+            StoredVector::Counts(bytes) => normalize_l2(LexicalVector(
+                bytes.0.iter().map(|&byte| f32::from(byte as i8)).collect(),
+            )),
+            StoredVector::Raw(bytes) => LexicalVector(
+                bytes
+                    .0
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
+            ),
+        };
+        if vector.0.len() == VECTOR_DIM {
+            Ok(vector)
+        } else {
+            Err("vector has the wrong number of dimensions")
+        }
+    }
+}
+
+/// The non-zero entries of a vector. A query has only a handful of terms, so
+/// comparing just those entries gives the same similarity for a few
+/// multiplications per document instead of [`VECTOR_DIM`].
+#[derive(Debug, Clone)]
+pub struct SparseVector(Vec<(usize, f32)>);
+
+impl SparseVector {
+    /// Cosine similarity to `other`; equal to the dense computation.
+    pub fn cosine_similarity(&self, other: &LexicalVector) -> f32 {
+        self.0.iter().map(|&(i, weight)| weight * other.0[i]).sum()
+    }
+}
+
+/// Accumulates weighted terms into a [`LexicalVector`].
+#[derive(Debug)]
+pub struct VectorBuilder(Vec<f32>);
+
+impl Default for VectorBuilder {
+    fn default() -> Self {
+        VectorBuilder(vec![0.0; VECTOR_DIM])
+    }
+}
+
+impl VectorBuilder {
+    /// The `(index, sign)` a term contributes to; reusable across vectors.
+    pub fn bucket(term: &str) -> (usize, f32) {
+        hash_bucket(term)
+    }
+
+    /// Adds `weight` for a term with the given bucket.
+    pub fn add(&mut self, (index, sign): (usize, f32), weight: f32) {
+        self.0[index] += sign * weight;
+    }
+
+    /// Scales the result to unit length.
+    pub fn finish(self) -> LexicalVector {
+        normalize_l2(LexicalVector(self.0))
+    }
+}
 
 impl LexicalVector {
     /// An all-zero vector (the embedding of empty/no text).
@@ -61,6 +161,11 @@ impl LexicalVector {
     /// L2-normalized, this is just their dot product.
     pub fn cosine_similarity(&self, other: &LexicalVector) -> f32 {
         self.0.iter().zip(other.0.iter()).map(|(a, b)| a * b).sum()
+    }
+
+    /// Keeps only the non-zero entries.
+    pub fn to_sparse(&self) -> SparseVector {
+        SparseVector(self.0.iter().copied().enumerate().filter(|&(_, x)| x != 0.0).collect())
     }
 }
 
@@ -76,15 +181,11 @@ pub fn embed_tf(text: &str) -> LexicalVector {
 /// against the current corpus (see [`query_vector`]).
 pub fn embed_weighted(text: &str, weight_fn: impl Fn(&str) -> f32) -> LexicalVector {
     let normalized = crate::text::normalize(text);
-    let tokens = crate::text::tokenize(&normalized);
-
-    let mut buckets = vec![0.0f32; VECTOR_DIM];
-    for token in &tokens {
-        let (index, sign) = hash_bucket(&token.text);
-        buckets[index] += sign * weight_fn(&token.text);
+    let mut vector = VectorBuilder::default();
+    for (_, word) in crate::text::words(&normalized) {
+        vector.add(hash_bucket(word), weight_fn(word));
     }
-
-    normalize_l2(LexicalVector(buckets))
+    vector.finish()
 }
 
 /// Builds the query-side vector for `terms`, weighting each term by
@@ -93,11 +194,19 @@ pub fn embed_weighted(text: &str, weight_fn: impl Fn(&str) -> f32) -> LexicalVec
 /// more to the vector, the same intuition BM25's IDF factor already
 /// captures, just expressed as a vector weight instead of a score term.
 pub fn query_vector(index: &Index, terms: &std::collections::HashSet<String>) -> Option<LexicalVector> {
+    // Terms that are never indexed have no meaningful document frequency, and
+    // counting them as maximally rare would let "the" dominate the vector.
+    let mut terms: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !crate::text::is_unindexable(term))
+        .collect();
     if terms.is_empty() {
         return None;
     }
+    terms.sort_unstable();
     let total_docs = index.document_count().max(1) as f32;
-    let text = terms.iter().cloned().collect::<Vec<_>>().join(" ");
+    let text = terms.join(" ");
     Some(embed_weighted(&text, |term| {
         let df = index
             .vocabulary
@@ -146,7 +255,7 @@ fn normalize_l2(mut v: LexicalVector) -> LexicalVector {
 /// search time.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct VectorIndex {
-    vectors: HashMap<crate::document::DocId, LexicalVector>,
+    vectors: DocMap<LexicalVector>,
 }
 
 impl VectorIndex {
@@ -206,17 +315,13 @@ pub struct ChunkVector {
 /// A chunk-level match should surface as "the whole document ranked, with
 /// the winning chunk's offsets available for snippet generation" rather
 /// than chunks competing as separate search results — `best_chunk_for`
-/// below is what a search-engine integration would call per candidate
+/// below is what `search::engine` calls per candidate
 /// document to get that chunk's cosine similarity and offsets, folding
 /// the similarity into the same scoring path `vector_weight` already
-/// uses in `crate::ranking`. That wiring (calling this from
-/// `search::engine` alongside the existing whole-document
-/// `VectorIndex::get` lookup) is not yet done in this pass — the storage,
-/// chunking, and per-chunk scoring math here are complete and tested
-/// independent of it.
+/// uses.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ChunkVectorIndex {
-    chunks: HashMap<crate::document::DocId, Vec<ChunkVector>>,
+    chunks: DocMap<Vec<ChunkVector>>,
 }
 
 impl ChunkVectorIndex {
@@ -245,6 +350,11 @@ impl ChunkVectorIndex {
         self.chunks.insert(doc_id, vectors);
     }
 
+    /// Stores already-computed chunk vectors for `doc_id`.
+    pub fn set(&mut self, doc_id: crate::document::DocId, chunks: Vec<ChunkVector>) {
+        self.chunks.insert(doc_id, chunks);
+    }
+
     /// Removes all stored chunk vectors for `doc_id`.
     pub fn remove(&mut self, doc_id: crate::document::DocId) {
         self.chunks.remove(&doc_id);
@@ -257,9 +367,9 @@ impl ChunkVectorIndex {
     pub fn best_chunk_for(
         &self,
         doc_id: crate::document::DocId,
-        query_vector: &LexicalVector,
+        query_vector: &SparseVector,
     ) -> Option<(&ChunkVector, f32)> {
-        self.chunks.get(&doc_id)?.iter().map(|c| (c, c.vector.cosine_similarity(query_vector))).max_by(
+        self.chunks.get(&doc_id)?.iter().map(|c| (c, query_vector.cosine_similarity(&c.vector))).max_by(
             |a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal),
         )
     }
@@ -353,7 +463,7 @@ mod tests {
         );
         assert!(index.document_count() == 1);
 
-        let query = embed_tf("rust ownership borrowing memory safety");
+        let query = embed_tf("rust ownership borrowing memory safety").to_sparse();
         let (best_chunk, similarity) = index.best_chunk_for(1, &query).expect("should find a chunk");
         assert!(similarity > 0.0);
         assert!(best_chunk.end_offset > best_chunk.start_offset);
@@ -362,7 +472,30 @@ mod tests {
     #[test]
     fn chunk_index_returns_none_for_unindexed_doc() {
         let index = ChunkVectorIndex::new();
-        let query = embed_tf("anything");
+        let query = embed_tf("anything").to_sparse();
         assert!(index.best_chunk_for(999, &query).is_none());
+    }
+
+    #[test]
+    fn stored_vectors_round_trip_compactly() {
+        for text in ["rust", "rust rust parser parser parser", "a b c d e a a", ""] {
+            let vector = embed_tf(text);
+            let bytes = bincode::serialize(&vector).unwrap();
+            assert!(bytes.len() < VECTOR_DIM + 32, "{text:?} took {} bytes", bytes.len());
+            let restored: LexicalVector = bincode::deserialize(&bytes).unwrap();
+            assert!(restored.0.iter().zip(&vector.0).all(|(a, b)| (a - b).abs() <= 1e-6));
+        }
+        let weighted = embed_weighted("rust parser engine", |t| t.len() as f32 * 0.317);
+        let bytes = bincode::serialize(&weighted).unwrap();
+        let restored: LexicalVector = bincode::deserialize(&bytes).unwrap();
+        assert!(restored.0.iter().zip(&weighted.0).all(|(a, b)| (a - b).abs() <= 1e-6));
+    }
+
+    #[test]
+    fn sparse_similarity_equals_dense_similarity() {
+        let query = embed_weighted("rust borrow checker", |t| t.len() as f32);
+        let document = embed_tf("the borrow checker in rust checks every borrow");
+        let sparse = query.to_sparse().cosine_similarity(&document);
+        assert!((sparse - query.cosine_similarity(&document)).abs() < 1e-6);
     }
 }

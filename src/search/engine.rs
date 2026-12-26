@@ -1,16 +1,16 @@
-//! Query evaluation: walks a [`QueryNode`] tree and produces the set of
-//! matching documents, each annotated with the per-term match information
-//! the ranking stage needs.
+//! Search: finds the documents matching a [`QueryNode`] (see
+//! [`super::matching`]), scores them, and returns the requested page.
 
-use log::{debug, info};
+use log::info;
 use serde::{Deserialize, Serialize};
 
-use crate::document::DocId;
+use super::matching::{Evaluator, MatchSet};
+use crate::document::{DocId, DocumentMetadata};
 use crate::index::Index;
-use crate::query::{CompareOp, QueryNode};
-use crate::ranking::{self, MatchInfo, ScoreExplanation};
-use crate::spellcheck::levenshtein_distance;
-use std::collections::{HashMap, HashSet};
+use crate::query::QueryNode;
+use crate::ranking::{Candidate, ScoreExplanation, Scorer};
+use crate::vector::{ChunkVectorIndex, SparseVector, VectorIndex};
+use crate::webdoc::WebPageMeta;
 
 /// Which subset of the index a search should draw from — the core of the
 /// four-mode toggle (Local / Web / Hybrid / Tor).
@@ -183,34 +183,46 @@ pub fn compute_result_features(
     index: &Index,
     p: &Personalization,
 ) -> std::collections::HashMap<DocId, crate::ranking::adaptive::Features> {
-    if results.is_empty() {
-        return std::collections::HashMap::new();
-    }
-    let (min_score, max_score) = results
+    let inputs: Vec<_> = results
         .iter()
-        .fold((f32::MAX, f32::MIN), |(lo, hi), r| (lo.min(r.score), hi.max(r.score)));
-    let (min_modified, max_modified) = results
-        .iter()
-        .fold((i64::MAX, i64::MIN), |(lo, hi), r| (lo.min(r.modified_unix), hi.max(r.modified_unix)));
-
-    results
-        .iter()
-        .map(|r| {
-            let domain = index.web.get(r.doc_id).map(|m| m.domain.as_str());
-            let features = crate::ranking::adaptive::compute_features(
-                domain,
-                r.source_kind,
-                p.frequently_clicked_kind,
-                r.modified_unix,
-                min_modified,
-                max_modified,
-                r.score,
-                min_score,
-                max_score,
-            );
-            (r.doc_id, features)
-        })
+        .map(|r| (r.doc_id, r.source_kind, r.modified_unix, r.score))
+        .collect();
+    personal_features(&inputs, index, p)
+        .zip(results)
+        .map(|(features, r)| (r.doc_id, features))
         .collect()
+}
+
+/// The features of each `(document, source, modified time, score)`, in order.
+/// Recency and score are normalized over the whole input.
+fn personal_features<'a>(
+    inputs: &'a [(DocId, crate::entity::SourceKind, i64, f32)],
+    index: &'a Index,
+    p: &'a Personalization,
+) -> impl Iterator<Item = crate::ranking::adaptive::Features> + 'a {
+    let (min_modified, max_modified) = inputs
+        .iter()
+        .fold((i64::MAX, i64::MIN), |(lo, hi), i| (lo.min(i.2), hi.max(i.2)));
+    let (min_score, max_score) = inputs
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), i| (lo.min(i.3), hi.max(i.3)));
+    inputs.iter().map(move |&(doc_id, source_kind, modified_unix, score)| {
+        crate::ranking::adaptive::compute_features(
+            index.web.get(doc_id).map(|m| m.domain.as_str()),
+            source_kind,
+            p.frequently_clicked_kind,
+            modified_unix,
+            min_modified,
+            max_modified,
+            score,
+            min_score,
+            max_score,
+        )
+    })
+}
+
+fn personal_boost(p: &Personalization, features: &crate::ranking::adaptive::Features) -> f32 {
+    0.85 + 0.3 * p.model.predict(features)
 }
 
 /// Applies the personal ranking model as a real, live re-ranking signal:
@@ -224,14 +236,13 @@ pub fn compute_result_features(
 /// over `results` itself (what the person is actually looking at this
 /// search), not any global scale.
 pub fn apply_personal_boost(results: &mut [SearchResult], index: &Index, p: &Personalization) {
-    if results.is_empty() {
+    if results.is_empty() || !p.model.is_trained() {
         return;
     }
     let features_by_doc = compute_result_features(results, index, p);
     for result in results.iter_mut() {
         let Some(features) = features_by_doc.get(&result.doc_id) else { continue };
-        let boost = 0.85 + 0.3 * p.model.predict(features);
-        result.score *= boost;
+        result.score *= personal_boost(p, features);
         result.explanation.final_score = result.score;
     }
     // Personalization can reorder results relative to the rest of the
@@ -311,189 +322,230 @@ fn search_with_personalization(
     ctx: Option<&crate::entity::SearchContext>,
 ) -> SearchOutcome {
     info!("search query: {:?} (mode={:?})", query, mode);
-    let matches = evaluate(query, index);
     let now_unix = chrono::Utc::now().timestamp();
+    let mut evaluator = Evaluator::new(index, now_unix);
+    let matches = evaluator.evaluate(query);
 
-    let query_terms = crate::query::collect_terms(query);
-    let query_vec = if config.vector_weight > 0.0 {
-        crate::vector::query_vector(index, &query_terms)
-    } else {
-        None
-    };
-
-    let mut results: Vec<SearchResult> = matches
-        .into_iter()
-        .filter_map(|(doc_id, mut match_info)| {
-            let metadata = index.store.get(doc_id)?;
-
-            // Permission filtering: skip documents `ctx` isn't allowed to
-            // see, before scoring/pagination for the same reason mode
-            // filtering does below — so `offset`/`limit` apply to the set
-            // of results the caller is actually permitted to see, rather
-            // than a hidden document silently consuming a page slot.
-            // `ctx: None` means "no permission context supplied" (e.g.
-            // most existing internal/test callers) and performs no
-            // filtering at all, matching this function's behavior before
-            // ACL data existed — real enforcement is opt-in by passing
-            // `Some(ctx)`, which every live request-serving entry point
-            // (`api::mod`, `cli::commands`) does.
-            if let Some(ctx) = ctx {
-                if !metadata.acl.is_visible_to(ctx) {
-                    return None;
-                }
-            }
-            let web_meta = index.web.get(doc_id);
-            let is_web = web_meta.is_some();
-            let is_onion = web_meta
-                .map(|m| m.url.to_lowercase().contains(".onion"))
-                .unwrap_or(false);
-
-            // Mode filtering happens before scoring/pagination so offset
-            // and limit apply to the *filtered* set, not the full match
-            // set with out-of-mode results silently consuming page slots.
-            match mode {
-                SearchMode::Local => {
-                    if is_web {
-                        return None;
-                    }
-                }
-                SearchMode::Web => {
-                    if !is_web || is_onion {
-                        return None;
-                    }
-                }
-                SearchMode::Tor => {
-                    if !is_web || !is_onion {
-                        return None;
-                    }
-                }
-                SearchMode::Both => {
-                    // No source filtering; every match is a candidate.
-                    // .onion results are still excluded from hybrid mode
-                    // for the same reason Web mode excludes them: they
-                    // need Tor Browser specifically, and hybrid mode's
-                    // whole point is "give me an ordinary merged view."
-                    if is_onion {
-                        return None;
-                    }
-                }
-            }
-
-            if !match_info.filename_match {
-                match_info.filename_match = !match_info.term_frequencies.is_empty()
-                    && match_info
-                        .term_frequencies
-                        .keys()
-                        .all(|term| metadata.file_name.to_lowercase().contains(term.as_str()));
-            }
-            if !match_info.url_match {
-                let path_lower = metadata.path.to_string_lossy().to_lowercase();
-                match_info.url_match = !match_info.term_frequencies.is_empty()
-                    && match_info
-                        .term_frequencies
-                        .keys()
-                        .any(|term| path_lower.contains(term.as_str()));
-            }
-
-            let mut explanation =
-                ranking::score_document(index, doc_id, &match_info, config, now_unix, clicks)?;
-
-            let mut best_chunk_span: Option<(u32, u32)> = None;
-
-            if mode == SearchMode::Both && !is_web {
-                explanation.final_score *= config.local_boost;
-            }
-
-            if let Some(qv) = &query_vec {
-                // Whole-document similarity (always available if this doc
-                // has any vector at all) and, for long documents,
-                // chunk-level similarity from `ChunkVectorIndex` — see
-                // its doc comment on why this is "same scoring path,
-                // extra candidate signal" rather than chunks competing
-                // as separate results. Take whichever is stronger: a
-                // long document that's only relevant in one section
-                // should still surface via that section's chunk vector
-                // even if its whole-document vector gets diluted by
-                // everything else in the doc.
-                let whole_doc_sim = index.vectors.get(doc_id).map(|dv| qv.cosine_similarity(dv).max(0.0));
-                let chunk_match = index.chunk_vectors.best_chunk_for(doc_id, qv);
-                let chunk_sim = chunk_match.as_ref().map(|(_, sim)| sim.max(0.0));
-
-                let best_similarity = match (whole_doc_sim, chunk_sim) {
-                    (Some(w), Some(c)) => Some(w.max(c)),
-                    (Some(w), None) => Some(w),
-                    (None, Some(c)) => Some(c),
-                    (None, None) => None,
-                };
-
-                if let Some(similarity) = best_similarity {
-                    let vector_boost = 1.0 + config.vector_weight * similarity;
-                    explanation.vector_boost = vector_boost;
-                    explanation.final_score *= vector_boost;
-                }
-
-                // Only record the winning chunk's span if the chunk
-                // actually won (equal-or-better than the whole-doc
-                // similarity) — otherwise the whole-document vector was
-                // the better signal and there's no single span to point
-                // a snippet at.
-                if let (Some(c), Some(sim)) = (&chunk_match, chunk_sim) {
-                    if Some(sim) >= whole_doc_sim {
-                        best_chunk_span = Some((c.0.start_offset, c.0.end_offset));
-                    }
-                }
-            }
-
-            let final_score = explanation.final_score;
-            Some(SearchResult {
-                doc_id,
-                path: metadata.path.clone(),
-                file_name: metadata.file_name.clone(),
-                size_bytes: metadata.size_bytes,
-                modified_unix: metadata.modified_unix,
-                match_count: match_info.term_frequencies.len(),
-                score: final_score,
-                explanation,
-                is_web,
-                is_onion,
-                source_kind: source_kind_for(is_web, &metadata.extension),
-                normalized_score: final_score,
-                best_chunk_span,
-            })
-        })
-        .collect();
-
-    debug!("search returned {} raw results (mode={:?})", results.len(), mode);
-
+    let mut ranked = rank(index, query, config, &evaluator, &matches, clicks, mode, ctx, now_unix);
     if mode == SearchMode::Both {
-        results = dedupe_hybrid_cross_source(index, results, config.hybrid_dedup_min_similarity);
-        apply_hybrid_ranker(&mut results, config);
+        dedupe_hybrid_cross_source(index, &mut ranked, config.hybrid_dedup_min_similarity);
+        apply_hybrid_ranker(&mut ranked, config);
     }
 
     // Personalization must run on every eligible candidate rather than the
     // already-paginated first page. Otherwise it can never promote a better
     // personalized result from a later page into the page the user sees.
-    if let Some(personalization) = personalization {
-        apply_personal_boost(&mut results, index, personalization);
+    if let Some(p) = personalization.filter(|p| p.model.is_trained()) {
+        let inputs: Vec<_> = ranked
+            .iter()
+            .map(|r| (r.doc_id, r.source_kind, r.metadata.modified_unix, r.score()))
+            .collect();
+        for (r, features) in ranked.iter_mut().zip(personal_features(&inputs, index, p)) {
+            r.explanation.final_score *= personal_boost(p, &features);
+        }
     }
 
-    results.sort_by(compare_search_results);
-
-    let total = results.len();
-    let local_count = results.iter().filter(|r| !r.is_web).count();
-    let web_count = total - local_count;
-
-    let paginated = results.into_iter().skip(offset).take(limit).collect();
+    let total = ranked.len();
+    let web_count = ranked.iter().filter(|r| r.web.is_some()).count();
+    let results = top_page(ranked, offset, limit)
+        .into_iter()
+        .map(Ranked::into_result)
+        .collect();
     SearchOutcome {
-        results: paginated,
+        results,
         total,
-        local_count,
+        local_count: total - web_count,
         web_count,
         #[cfg(not(target_family = "wasm"))]
         instant_answer: None,
         #[cfg(not(target_family = "wasm"))]
         federated_results: None,
     }
+}
+
+/// A scored match. Borrows from the index, so ranking thousands of matches
+/// to show ten does not copy thousands of paths.
+struct Ranked<'a> {
+    doc_id: DocId,
+    metadata: &'a DocumentMetadata,
+    web: Option<&'a WebPageMeta>,
+    source_kind: crate::entity::SourceKind,
+    match_count: usize,
+    explanation: ScoreExplanation,
+    /// Set by [`apply_hybrid_ranker`]; elsewhere there is only one source, so
+    /// the plain score is already comparable.
+    normalized_score: Option<f32>,
+    best_chunk_span: Option<(u32, u32)>,
+}
+
+impl Ranked<'_> {
+    fn score(&self) -> f32 {
+        self.explanation.final_score
+    }
+
+    fn into_result(self) -> SearchResult {
+        SearchResult {
+            doc_id: self.doc_id,
+            path: self.metadata.path.clone(),
+            file_name: self.metadata.file_name.clone(),
+            size_bytes: self.metadata.size_bytes,
+            modified_unix: self.metadata.modified_unix,
+            match_count: self.match_count,
+            score: self.score(),
+            is_web: self.web.is_some(),
+            is_onion: self.web.is_some_and(|m| m.is_onion()),
+            source_kind: self.source_kind,
+            normalized_score: self.normalized_score.unwrap_or(self.score()),
+            best_chunk_span: self.best_chunk_span,
+            explanation: self.explanation,
+        }
+    }
+}
+
+/// Scores every match that `mode` and `ctx` allow. Both are applied here,
+/// before pagination, so that hidden documents never use up a place on the
+/// page. `ctx: None` means no permission filtering; every live entry point
+/// passes a context.
+#[allow(clippy::too_many_arguments)]
+fn rank<'a>(
+    index: &'a Index,
+    query: &QueryNode,
+    config: &crate::config::RankingConfig,
+    evaluator: &Evaluator,
+    matches: &MatchSet,
+    clicks: Option<&crate::clicks::ClickLog>,
+    mode: SearchMode,
+    ctx: Option<&crate::entity::SearchContext>,
+    now_unix: i64,
+) -> Vec<Ranked<'a>> {
+    struct Term<'t> {
+        weight: f32,
+        finder: memchr::memmem::Finder<'t>,
+    }
+
+    let scorer = Scorer::new(index, config, now_unix, clicks);
+    let terms: Vec<Term> = evaluator
+        .terms
+        .iter()
+        .map(|term| Term {
+            weight: scorer.term_weight(term.document_frequency),
+            finder: memchr::memmem::Finder::new(term.text),
+        })
+        .collect();
+    let query_vector = if config.vector_weight > 0.0 {
+        crate::vector::query_vector(index, &crate::query::collect_terms(query))
+            .map(|vector| vector.to_sparse())
+    } else {
+        None
+    };
+    // Decode these sections once here rather than checking per document.
+    let vectors: Option<(&SparseVector, &VectorIndex, &ChunkVectorIndex)> = query_vector
+        .as_ref()
+        .map(|query| (query, &*index.vectors, &*index.chunk_vectors));
+
+    let mut ranked = Vec::with_capacity(matches.docs.len());
+    for m in &matches.docs {
+        let doc_id = m.doc_id;
+        let Some(metadata) = index.store.get(doc_id) else { continue };
+        if ctx.is_some_and(|ctx| !metadata.acl.is_visible_to(ctx)) {
+            continue;
+        }
+        let web = index.web.get(doc_id);
+        // Onion pages only open in Tor Browser, so they are kept out of every
+        // mode except the one that asks for them.
+        let in_mode = match (mode, web) {
+            (SearchMode::Local, web) => web.is_none(),
+            (SearchMode::Web, web) => web.is_some_and(|m| !m.is_onion()),
+            (SearchMode::Tor, web) => web.is_some_and(|m| m.is_onion()),
+            (SearchMode::Both, web) => !web.is_some_and(|m| m.is_onion()),
+        };
+        if !in_mode {
+            continue;
+        }
+
+        let hits = matches.hits(m);
+        let length_norm = scorer.length_norm(metadata.token_count);
+        let mut bm25 = 0.0;
+        let mut filename_match = !hits.is_empty();
+        let mut url_match = false;
+        let (name, path) = index.store.lowercase_names(doc_id).unwrap_or_default();
+        for hit in hits {
+            let term = &terms[hit.term as usize];
+            bm25 += scorer.term_score(term.weight, hit.frequency, length_norm);
+            filename_match = filename_match && term.finder.find(name.as_bytes()).is_some();
+            url_match = url_match || term.finder.find(path.as_bytes()).is_some();
+        }
+        let Some(mut explanation) = scorer.score(&Candidate {
+            doc_id,
+            metadata,
+            web,
+            bm25,
+            filename_match,
+            exact_phrase_match: m.exact_phrase,
+            url_match,
+        }) else {
+            continue;
+        };
+        if mode == SearchMode::Both && web.is_none() {
+            explanation.final_score *= config.local_boost;
+        }
+
+        // Take the stronger of whole-document and best-chunk similarity: a
+        // long document that is relevant in only one section should still
+        // surface through that section. The chunk's span is reported only if
+        // the chunk was at least as good, since otherwise no single span
+        // explains the match.
+        let mut best_chunk_span = None;
+        if let Some((query, vectors, chunk_vectors)) = vectors {
+            let whole = vectors.get(doc_id).map(|v| query.cosine_similarity(v).max(0.0));
+            let chunk = chunk_vectors
+                .best_chunk_for(doc_id, query)
+                .map(|(chunk, similarity)| (chunk, similarity.max(0.0)));
+            let mut similarity = whole;
+            if let Some((chunk, chunk_similarity)) = chunk {
+                if Some(chunk_similarity) >= whole {
+                    similarity = Some(chunk_similarity);
+                    best_chunk_span = Some((chunk.start_offset, chunk.end_offset));
+                }
+            }
+            if let Some(similarity) = similarity {
+                explanation.vector_boost = 1.0 + config.vector_weight * similarity;
+                explanation.final_score *= explanation.vector_boost;
+            }
+        }
+
+        ranked.push(Ranked {
+            doc_id,
+            metadata,
+            web,
+            source_kind: source_kind_for(web.is_some(), &metadata.extension),
+            match_count: hits.len(),
+            explanation,
+            normalized_score: None,
+            best_chunk_span,
+        });
+    }
+    ranked
+}
+
+/// The requested page in best-first order. Only the entries up to the end of
+/// the page are sorted. Ties are broken by path and then ID, so that pages
+/// never overlap.
+fn top_page(mut ranked: Vec<Ranked>, offset: usize, limit: usize) -> Vec<Ranked> {
+    let order = |a: &Ranked, b: &Ranked| {
+        b.score()
+            .total_cmp(&a.score())
+            .then_with(|| a.metadata.path.cmp(&b.metadata.path))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    };
+    let end = offset.saturating_add(limit);
+    if end < ranked.len() {
+        ranked.select_nth_unstable_by(end, order);
+        ranked.truncate(end);
+    }
+    ranked.sort_unstable_by(order);
+    ranked.drain(..offset.min(ranked.len()));
+    ranked
 }
 
 /// Thin wrapper around [`search`] for callers that have the *raw* query
@@ -614,75 +666,22 @@ pub fn search_with_federation(
     Ok(outcome)
 }
 
-/// Runs `entity::HybridRanker::merge` on hybrid-mode results, writing its
-/// cross-source-normalized score back onto each [`SearchResult`] as
-/// `normalized_score`. This is a genuine call into the real ranker (not a
-/// parallel reimplementation) — it does the z-score-per-source
-/// normalization `entity::HybridRanker` exists for, using
-/// `config.local_boost` as the local-file source weight so the "local
-/// results get a nudge" behavior stays driven by one config knob instead
-/// of two independent numbers meaning almost the same thing.
+/// Sets `normalized_score` on hybrid-mode results using the same per-source
+/// z-score normalization as [`crate::entity::HybridRanker::merge`], with
+/// `config.local_boost` as the local-file weight.
 ///
-/// Permission filtering (`HybridRanker::merge`'s other job) isn't
-/// exercised meaningfully *here*: real enforcement now happens earlier,
-/// in `search`'s own `ctx`-based filter (see its doc comment) — by the
-/// time results reach this function, everything `ctx` isn't allowed to
-/// see has already been removed from `results`. Every candidate is
-/// built with `Acl::public()` below because that's simply true at this
-/// point in the pipeline (they already passed the real check), not
-/// because permission data doesn't exist upstream anymore.
-///
-/// `normalized_score` is deliberately *not* used as the primary sort key
-/// below (that stays `score`, unchanged): with the small result sets a
-/// hybrid search typically returns, z-score normalization within a
-/// single-candidate source group divides by a zero stddev and falls back
-/// to a flat `0.0` (see `HybridRanker::merge`'s doc comment), which would
-/// make e.g. one local result and one web result tie at `0.0` regardless
-/// of which one is actually the better match — losing exactly the "local
-/// result should still win" guarantee `local_boost` exists to provide.
-/// `normalized_score` is real and useful at larger result-set scale
-/// (many candidates per source, where the normalization has enough
-/// samples to be meaningful) and is exposed on `SearchResult` for API/UI
-/// consumers who want that specific, bias-corrected view; `score` stays
-/// the default because it's correct across the full range of result-set
-/// sizes hybrid search actually sees, including the very common
-/// "one or two results per source" case.
-fn apply_hybrid_ranker(results: &mut [SearchResult], config: &crate::config::RankingConfig) {
-    use crate::entity::{Acl, HybridRanker, SearchContext, SourceCandidate};
-
-    if results.is_empty() {
-        return;
-    }
-
-    let candidates: Vec<SourceCandidate> = results
-        .iter()
-        .map(|r| SourceCandidate {
-            id: r.doc_id.to_string(),
-            source: r.source_kind,
-            title: r.file_name.clone(),
-            snippet: String::new(),
-            raw_score: r.score,
-            acl: Acl::public(),
-        })
-        .collect();
-
-    let mut ranker = HybridRanker::default();
+/// It is deliberately not the sort key: with one result per source, which is
+/// common, every z-score is `0.0`, and the "local result should still win"
+/// guarantee of `local_boost` would be lost. It is exposed for API and UI
+/// consumers that want a view corrected for differences between sources.
+fn apply_hybrid_ranker(ranked: &mut [Ranked], config: &crate::config::RankingConfig) {
+    let mut ranker = crate::entity::HybridRanker::default();
     ranker
         .source_weights
         .insert(crate::entity::SourceKind::LocalFile, config.local_boost);
-
-    let ctx = SearchContext::default();
-    let merged = ranker.merge(candidates, &ctx);
-
-    let normalized_by_id: HashMap<String, f32> = merged
-        .into_iter()
-        .map(|e| (e.id, e.normalized_score))
-        .collect();
-
-    for result in results.iter_mut() {
-        if let Some(&n) = normalized_by_id.get(&result.doc_id.to_string()) {
-            result.normalized_score = n;
-        }
+    let scores: Vec<_> = ranked.iter().map(|r| (r.source_kind, r.score())).collect();
+    for (r, normalized) in ranked.iter_mut().zip(ranker.normalize(&scores)) {
+        r.normalized_score = Some(normalized);
     }
 }
 
@@ -691,419 +690,35 @@ fn apply_hybrid_ranker(results: &mut [SearchResult], config: &crate::config::Ran
 /// `min_similarity`), only the local result is kept — "you already have
 /// this on disk" outranks "here's a copy of it on the web."
 ///
-/// Skips the comparison entirely (returning `results` unchanged) once the
-/// pre-pagination candidate count exceeds [`HYBRID_DEDUP_MAX_CANDIDATES`],
-/// since this is an O(n^2) pairwise comparison; see that constant's doc
-/// comment for the tradeoff this represents.
-fn dedupe_hybrid_cross_source(
-    index: &Index,
-    results: Vec<SearchResult>,
-    min_similarity: f32,
-) -> Vec<SearchResult> {
-    if results.len() > HYBRID_DEDUP_MAX_CANDIDATES {
-        debug!(
-            "hybrid dedup skipped: {} candidates exceeds cap of {}",
-            results.len(),
-            HYBRID_DEDUP_MAX_CANDIDATES
-        );
-        return results;
+/// Does nothing once the candidate count exceeds
+/// [`HYBRID_DEDUP_MAX_CANDIDATES`], since this is an O(n^2) pairwise
+/// comparison; see that constant's doc comment for the tradeoff.
+fn dedupe_hybrid_cross_source(index: &Index, ranked: &mut Vec<Ranked>, min_similarity: f32) {
+    if ranked.len() > HYBRID_DEDUP_MAX_CANDIDATES
+        || ranked.iter().all(|r| r.web.is_some())
+        || ranked.iter().all(|r| r.web.is_none())
+    {
+        return;
     }
-
-    let local_fingerprints: Vec<(DocId, crate::dedup::SimHash)> = results
+    let duplicates = &*index.duplicates;
+    let local: Vec<crate::dedup::SimHash> = ranked
         .iter()
-        .filter(|r| !r.is_web)
-        .filter_map(|r| index.duplicates.simhash_of(r.doc_id).map(|s| (r.doc_id, s)))
+        .filter(|r| r.web.is_none())
+        .filter_map(|r| duplicates.simhash_of(r.doc_id))
         .collect();
-
-    if local_fingerprints.is_empty() {
-        return results;
-    }
-
-    let mut to_remove: HashSet<DocId> = HashSet::new();
-    for result in results.iter().filter(|r| r.is_web) {
-        let Some(web_sim) = index.duplicates.simhash_of(result.doc_id) else {
-            continue;
-        };
-        let is_duplicate_of_a_local_file = local_fingerprints
-            .iter()
-            .any(|(_, local_sim)| local_sim.similarity(&web_sim) >= min_similarity);
-        if is_duplicate_of_a_local_file {
-            to_remove.insert(result.doc_id);
-        }
-    }
-
-    if to_remove.is_empty() {
-        return results;
-    }
-
-    debug!(
-        "hybrid dedup: removing {} web result(s) that duplicate a local file",
-        to_remove.len()
-    );
-    results
-        .into_iter()
-        .filter(|r| !to_remove.contains(&r.doc_id))
-        .collect()
-}
-
-/// Recursively evaluates a query node against the index, returning the
-/// matching documents and their per-term match info.
-fn evaluate(node: &QueryNode, index: &Index) -> HashMap<DocId, MatchInfo> {
-    match node {
-        QueryNode::Term(term) => match_term(term, index),
-        QueryNode::Phrase(terms) => match_phrase(terms, index),
-        QueryNode::Prefix(prefix) => match_predicate(index, |t| t.starts_with(prefix.as_str())),
-        QueryNode::Wildcard(pattern) => match_predicate(index, |t| wildcard_matches(pattern, t)),
-        QueryNode::Fuzzy { term, max_distance } => {
-            match_predicate(index, |t| levenshtein_distance(term, t) <= *max_distance)
-        }
-        QueryNode::And(children) => evaluate_and(children, index),
-        QueryNode::Or(children) => evaluate_or(children, index),
-        QueryNode::Not(inner) => evaluate_not(inner, index),
-        QueryNode::FilterExt(ext) => filter_docs(index, |meta| &meta.extension == ext),
-        QueryNode::FilterPath(substring) => filter_docs(index, |meta| {
-            meta.path
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(substring.as_str())
-        }),
-        QueryNode::FilterName(substring) => filter_docs(index, |meta| {
-            meta.file_name.to_lowercase().contains(substring.as_str())
-        }),
-        QueryNode::FilterSize(op, threshold) => {
-            filter_docs(index, |meta| compare(meta.size_bytes, *op, *threshold))
-        }
-        QueryNode::FilterModified(op, threshold_seconds) => {
-            let now = chrono::Utc::now().timestamp();
-            filter_docs(index, |meta| {
-                let age_seconds = now - meta.modified_unix;
-                // For `modified<7d` (newer than 7 days) age must be LESS than
-                // the threshold; for `modified>7d` (older) age must be
-                // GREATER. This is the inverse of a naive numeric comparison,
-                // which is why we special-case it here rather than reusing
-                // `compare` directly against age.
-                match op {
-                    CompareOp::LessThan => age_seconds < *threshold_seconds,
-                    CompareOp::GreaterThan => age_seconds > *threshold_seconds,
-                    CompareOp::Equal => age_seconds == *threshold_seconds,
-                }
+    ranked.retain(|r| {
+        r.web.is_none()
+            || duplicates.simhash_of(r.doc_id).map_or(true, |page| {
+                local.iter().all(|file| file.similarity(&page) < min_similarity)
             })
-        }
-        QueryNode::FilterSite(domain) => filter_web_docs(index, |meta| {
-            meta.domain == *domain || meta.domain.ends_with(&format!(".{domain}"))
-        }),
-        QueryNode::FilterDate(op, threshold_unix) => filter_docs(index, |meta| match op {
-            CompareOp::LessThan => meta.modified_unix < *threshold_unix,
-            CompareOp::GreaterThan => meta.modified_unix > *threshold_unix,
-            CompareOp::Equal => meta.modified_unix == *threshold_unix,
-        }),
-        QueryNode::FilterLang(lang) => {
-            filter_web_docs(index, |meta| meta.lang.as_deref() == Some(lang.as_str()))
-        }
-        QueryNode::FilterAuthor(author) => filter_web_docs(index, |meta| {
-            meta.author
-                .as_deref()
-                .map(|a| a.to_lowercase().contains(author.as_str()))
-                .unwrap_or(false)
-        }),
-        QueryNode::FilterEntity(name) => filter_by_entity(index, name),
-    }
-}
-
-/// Like [`filter_docs`], but restricts to documents the knowledge graph
-/// (`crate::graph::GraphBuilder`) recorded a mention of an entity whose
-/// name contains `name` in, for the `@person:`/`@org:` query operators.
-/// Entity mentions are stored keyed by `doc_id.to_string()` as the
-/// `source_id` (see `Index::index_document`), so resolving a matching
-/// entity's mentions back to `DocId`s is a direct string-to-`DocId`
-/// parse — this only fails to round-trip if the graph somehow has a
-/// `source_id` that was never a `DocId` to begin with, which doesn't
-/// happen anywhere `GraphBuilder::ingest` is actually called in this
-/// codebase.
-fn filter_by_entity(index: &Index, name: &str) -> HashMap<DocId, MatchInfo> {
-    index
-        .graph
-        .entities_containing(name)
-        .into_iter()
-        .flat_map(|entity| entity.mentions.iter())
-        .filter_map(|mention| mention.source_id.parse::<DocId>().ok())
-        .map(|doc_id| (doc_id, MatchInfo::default()))
-        .collect()
-}
-
-fn compare(value: u64, op: CompareOp, threshold: u64) -> bool {
-    match op {
-        CompareOp::GreaterThan => value > threshold,
-        CompareOp::LessThan => value < threshold,
-        CompareOp::Equal => value == threshold,
-    }
-}
-
-fn filter_docs(
-    index: &Index,
-    predicate: impl Fn(&crate::document::DocumentMetadata) -> bool,
-) -> HashMap<DocId, MatchInfo> {
-    index
-        .store
-        .iter()
-        .filter(|(_, meta)| predicate(meta))
-        .map(|(id, _)| (id, MatchInfo::default()))
-        .collect()
-}
-
-/// Like [`filter_docs`], but the predicate examines a web page's crawl
-/// metadata rather than its generic [`crate::document::DocumentMetadata`].
-/// Documents with no web metadata (local files) never match.
-fn filter_web_docs(
-    index: &Index,
-    predicate: impl Fn(&crate::webdoc::WebPageMeta) -> bool,
-) -> HashMap<DocId, MatchInfo> {
-    index
-        .web
-        .iter()
-        .filter(|(_, meta)| predicate(meta))
-        .map(|(id, _)| (id, MatchInfo::default()))
-        .collect()
-}
-
-fn match_term(term: &str, index: &Index) -> HashMap<DocId, MatchInfo> {
-    let mut results = HashMap::new();
-    if let Some(term_id) = index.vocabulary.get(term) {
-        if let Some(list) = index.inverted.postings_for(term_id) {
-            for posting in &list.postings {
-                let entry = results
-                    .entry(posting.doc_id)
-                    .or_insert_with(MatchInfo::default);
-                entry
-                    .term_frequencies
-                    .insert(term.to_string(), posting.term_frequency);
-            }
-        }
-    }
-    results
-}
-
-/// Matches every vocabulary term satisfying `predicate`, unioning their
-/// postings into a single match-info map. Used for prefix, wildcard, and
-/// fuzzy queries, all of which expand to a set of concrete terms.
-fn match_predicate(index: &Index, predicate: impl Fn(&str) -> bool) -> HashMap<DocId, MatchInfo> {
-    let mut results: HashMap<DocId, MatchInfo> = HashMap::new();
-    for (term, term_id) in index.vocabulary.iter() {
-        if !predicate(term) {
-            continue;
-        }
-        if let Some(list) = index.inverted.postings_for(term_id) {
-            for posting in &list.postings {
-                let entry = results
-                    .entry(posting.doc_id)
-                    .or_insert_with(MatchInfo::default);
-                entry
-                    .term_frequencies
-                    .entry(term.to_string())
-                    .and_modify(|tf| *tf += posting.term_frequency)
-                    .or_insert(posting.term_frequency);
-            }
-        }
-    }
-    results
-}
-
-/// Matches an exact, contiguous phrase by intersecting the postings of each
-/// term and verifying that their positions are consecutive.
-fn match_phrase(terms: &[String], index: &Index) -> HashMap<DocId, MatchInfo> {
-    if terms.is_empty() {
-        return HashMap::new();
-    }
-    if terms.len() == 1 {
-        return match_term(&terms[0], index);
-    }
-
-    let posting_lists: Option<Vec<&crate::index::posting::PostingList>> = terms
-        .iter()
-        .map(|t| {
-            index
-                .vocabulary
-                .get(t)
-                .and_then(|id| index.inverted.postings_for(id))
-        })
-        .collect();
-
-    let posting_lists = match posting_lists {
-        Some(lists) => lists,
-        None => return HashMap::new(), // one of the terms never occurs at all
-    };
-
-    // Start from the rarest term's documents to minimize work.
-    let (rarest_idx, _) = posting_lists
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, list)| list.document_frequency())
-        .expect("terms is non-empty, so posting_lists is non-empty");
-
-    let mut results = HashMap::new();
-    for candidate in &posting_lists[rarest_idx].postings {
-        let doc_id = candidate.doc_id;
-
-        // Gather each term's position list within this document.
-        let position_lists: Option<Vec<&Vec<u32>>> = posting_lists
-            .iter()
-            .map(|list| list.get(doc_id).map(|p| &p.positions))
-            .collect();
-
-        let position_lists = match position_lists {
-            Some(lists) => lists,
-            None => continue, // doc is missing one of the terms entirely
-        };
-
-        if has_consecutive_run(&position_lists) {
-            let mut match_info = MatchInfo::default();
-            match_info.exact_phrase_match = true;
-            for (i, term) in terms.iter().enumerate() {
-                let tf = posting_lists[i]
-                    .get(doc_id)
-                    .map(|p| p.term_frequency)
-                    .unwrap_or(0);
-                match_info.term_frequencies.insert(term.clone(), tf);
-            }
-            results.insert(doc_id, match_info);
-        }
-    }
-    results
-}
-
-/// Returns `true` if there exists a starting position `p` such that
-/// `position_lists[0]` contains `p`, `position_lists[1]` contains `p+1`,
-/// `position_lists[2]` contains `p+2`, etc.
-fn has_consecutive_run(position_lists: &[&Vec<u32>]) -> bool {
-    let first_term_positions = position_lists[0];
-    let later_sets: Vec<HashSet<u32>> = position_lists[1..]
-        .iter()
-        .map(|positions| positions.iter().copied().collect())
-        .collect();
-
-    first_term_positions.iter().any(|&start| {
-        later_sets
-            .iter()
-            .enumerate()
-            .all(|(offset, set)| set.contains(&(start + offset as u32 + 1)))
-    })
-}
-
-fn evaluate_and(children: &[QueryNode], index: &Index) -> HashMap<DocId, MatchInfo> {
-    // Positive (non-NOT) children are intersected; NOT children subtract
-    // from the running result set.
-    let mut positive: Vec<&QueryNode> = Vec::new();
-    let mut negative: Vec<&QueryNode> = Vec::new();
-    for child in children {
-        if let QueryNode::Not(inner) = child {
-            negative.push(inner);
-        } else {
-            positive.push(child);
-        }
-    }
-
-    let mut result = if let Some((first, rest)) = positive.split_first() {
-        let mut acc = evaluate(first, index);
-        for child in rest {
-            let next = evaluate(child, index);
-            acc.retain(|doc_id, _| next.contains_key(doc_id));
-            for (doc_id, info) in next {
-                if let Some(existing) = acc.get_mut(&doc_id) {
-                    merge_match_info(existing, info);
-                }
-            }
-        }
-        acc
-    } else {
-        // All-negative AND (e.g. bare "NOT x"): start from the full universe.
-        index
-            .store
-            .iter()
-            .map(|(id, _)| (id, MatchInfo::default()))
-            .collect()
-    };
-
-    for neg in negative {
-        let excluded = evaluate(neg, index);
-        result.retain(|doc_id, _| !excluded.contains_key(doc_id));
-    }
-
-    result
-}
-
-fn evaluate_or(children: &[QueryNode], index: &Index) -> HashMap<DocId, MatchInfo> {
-    let mut result: HashMap<DocId, MatchInfo> = HashMap::new();
-    for child in children {
-        let child_matches = evaluate(child, index);
-        for (doc_id, info) in child_matches {
-            result
-                .entry(doc_id)
-                .and_modify(|existing| merge_match_info(existing, info.clone()))
-                .or_insert(info);
-        }
-    }
-    result
-}
-
-fn evaluate_not(inner: &QueryNode, index: &Index) -> HashMap<DocId, MatchInfo> {
-    let excluded = evaluate(inner, index);
-    index
-        .store
-        .iter()
-        .filter(|(id, _)| !excluded.contains_key(id))
-        .map(|(id, _)| (id, MatchInfo::default()))
-        .collect()
-}
-
-fn merge_match_info(existing: &mut MatchInfo, other: MatchInfo) {
-    for (term, tf) in other.term_frequencies {
-        existing
-            .term_frequencies
-            .entry(term)
-            .and_modify(|v| *v += tf)
-            .or_insert(tf);
-    }
-    existing.exact_phrase_match = existing.exact_phrase_match || other.exact_phrase_match;
-    existing.filename_match = existing.filename_match || other.filename_match;
-    existing.url_match = existing.url_match || other.url_match;
-}
-
-/// Matches a simple glob pattern (`*` = any run of characters, `?` = any
-/// single character) against a whole term.
-fn wildcard_matches(pattern: &str, term: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = term.chars().collect();
-    wildcard_recursive(&p, &t)
-}
-
-fn wildcard_recursive(pattern: &[char], text: &[char]) -> bool {
-    match pattern.first() {
-        None => text.is_empty(),
-        Some('*') => {
-            wildcard_recursive(&pattern[1..], text)
-                || (!text.is_empty() && wildcard_recursive(pattern, &text[1..]))
-        }
-        Some('?') => !text.is_empty() && wildcard_recursive(&pattern[1..], &text[1..]),
-        Some(c) => {
-            !text.is_empty() && *c == text[0] && wildcard_recursive(&pattern[1..], &text[1..])
-        }
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Document, DocumentMetadata};
-    use crate::webdoc::WebPageMeta;
+    use crate::document::Document;
     use std::path::PathBuf;
-
-    #[test]
-    fn glob_matching_basics() {
-        assert!(wildcard_matches("wor?d", "world"));
-        assert!(wildcard_matches("pars*", "parser"));
-        assert!(wildcard_matches("*ing", "parsing"));
-        assert!(!wildcard_matches("wor?d", "words"));
-    }
 
     fn index_local(index: &mut Index, path: &str, content: &str) -> DocId {
         let metadata = DocumentMetadata {
@@ -1907,5 +1522,62 @@ mod tests {
         assert_eq!(outcome.total, 1, "the private document should not count toward total either");
         assert_eq!(outcome.results.len(), 1);
         assert_eq!(outcome.results[0].file_name, "b-public.txt");
+    }
+
+    #[test]
+    fn natural_language_queries_are_not_defeated_by_stop_words() {
+        let mut index = Index::new();
+        index_local(&mut index, "/egg.txt", "how to boil an egg in the best way");
+        index_local(&mut index, "/art.txt", "this is the state of the art today");
+        index_local(&mut index, "/other.txt", "state art unrelated egg");
+        let paths = |query: &str| -> Vec<String> {
+            parse_and_search(&index, query, SearchMode::Local)
+                .results
+                .iter()
+                .map(|r| r.path.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(paths("how to boil an egg"), vec!["/egg.txt"]);
+        assert_eq!(paths("\"state of the art\""), vec!["/art.txt"]);
+        assert_eq!(paths("\"the state of the art\""), vec!["/art.txt"]);
+        assert!(paths("\"art state\"").is_empty());
+        assert!(paths("the").is_empty());
+    }
+
+    #[test]
+    fn punctuated_queries_match_the_way_text_was_split() {
+        let mut index = Index::new();
+        index_local(&mut index, "/tokio.txt", "call tokio::spawn from a well-known place");
+        index_local(&mut index, "/apart.txt", "spawn something, then use tokio");
+        for (query, expected) in
+            [("tokio::spawn", 1), ("well-known", 1), ("spawn,", 2), ("tokio & spawn", 2)]
+        {
+            let outcome = parse_and_search(&index, query, SearchMode::Local);
+            assert_eq!(outcome.total, expected, "query: {query}");
+        }
+    }
+
+    #[test]
+    fn pages_are_disjoint_and_together_equal_the_full_ranking() {
+        let mut index = Index::new();
+        for i in 0..57 {
+            let content = format!("rust {}", "filler ".repeat(i % 5));
+            index_local(&mut index, &format!("/{i:02}.txt"), &content);
+        }
+        let ast = crate::query::parse("rust").unwrap();
+        let config = crate::config::RankingConfig::default();
+        let page = |offset, limit| -> Vec<DocId> {
+            search(&index, &ast, &config, offset, limit, None, SearchMode::Local, None)
+                .results
+                .iter()
+                .map(|r| r.doc_id)
+                .collect()
+        };
+        let all = page(0, 1000);
+        assert_eq!(all.len(), 57);
+        let paged: Vec<DocId> = (0..7).flat_map(|p| page(p * 10, 10)).collect();
+        assert_eq!(paged, all);
+        assert!(page(100, 10).is_empty());
+        assert!(page(0, 0).is_empty());
     }
 }

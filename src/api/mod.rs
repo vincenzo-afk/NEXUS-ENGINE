@@ -12,6 +12,7 @@
 //! balancer rather than scaling this process directly (see the
 //! `distributed search` architecture note in the project README).
 
+pub mod assets;
 pub mod opensearch;
 pub mod rate_limit;
 pub mod request_queue;
@@ -143,7 +144,6 @@ struct ApiResult {
     /// `is_web` for clients that would rather match on a string.
     source_type: String,
     domain: Option<String>,
-    favicon: Option<String>,
     size: String,
     date: String,
     filetype: String,
@@ -212,30 +212,13 @@ struct ApiError {
     error: String,
 }
 
-fn find_frontend_dir() -> Option<PathBuf> {
-    // 1. Check current directory
-    if let Ok(cwd) = std::env::current_dir() {
-        let path = cwd.join("frontend");
-        if path.join("index.html").exists() {
-            return Some(path);
-        }
-    }
-    // 2. Check executable directory hierarchy
-    if let Ok(exe) = std::env::current_exe() {
-        let mut current = exe.parent();
-        while let Some(dir) = current {
-            let path = dir.join("frontend");
-            if path.join("index.html").exists() {
-                return Some(path);
-            }
-            let parent_path = dir.join("..").join("frontend");
-            if parent_path.join("index.html").exists() {
-                return Some(parent_path);
-            }
-            current = dir.parent();
-        }
-    }
-    None
+/// Where to read the web interface from instead of the copy built into the
+/// binary. Opt-in, so that running Nexus inside some other project that has
+/// a `frontend` folder never serves that project's files.
+fn frontend_override_dir() -> Option<PathBuf> {
+    std::env::var_os("NEXUS_FRONTEND_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -311,8 +294,35 @@ fn request_is_authorized(request: &tiny_http::Request, config: &Config) -> bool 
 }
 
 fn is_protected_api_path(path: &str) -> bool {
-    matches!(path, "/search" | "/suggest" | "/ask" | "/metrics" | "/open")
+    matches!(path, "/search" | "/suggest" | "/ask" | "/metrics" | "/open" | "/view")
         || path.starts_with("/view/")
+}
+
+fn static_header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("header is always valid ASCII")
+}
+
+/// Whether a request may start a program on this machine. Browsers send
+/// `Sec-Fetch-Site`; other local tools do not and are allowed.
+fn may_open_files(peer: Option<&std::net::SocketAddr>, fetch_site: Option<&str>) -> bool {
+    peer.is_some_and(|addr| addr.ip().to_canonical().is_loopback())
+        && matches!(fetch_site, None | Some("same-origin") | Some("none"))
+}
+
+/// The filter for a `filetype` parameter, which is one extension or a
+/// comma-separated list of them (`"rs,py,js"`).
+fn filetype_filter(value: &str) -> Option<QueryNode> {
+    let mut extensions: Vec<QueryNode> = value
+        .split(',')
+        .map(|ext| ext.trim().trim_start_matches('.').to_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .map(QueryNode::FilterExt)
+        .collect();
+    match extensions.len() {
+        0 => None,
+        1 => extensions.pop(),
+        _ => Some(QueryNode::Or(extensions)),
+    }
 }
 
 /// Returns the unspoofable client identity used by the per-client rate
@@ -324,35 +334,139 @@ fn rate_limit_client_key(remote_addr: Option<&std::net::SocketAddr>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Type-ahead suggestions for each search mode, built when first needed.
+/// Kept apart so that words from local files are never suggested for a web
+/// search.
+#[derive(Default)]
+struct Suggesters {
+    all: std::sync::OnceLock<crate::autocomplete::Autocomplete>,
+    web: std::sync::OnceLock<crate::autocomplete::Autocomplete>,
+    local: std::sync::OnceLock<crate::autocomplete::Autocomplete>,
+    tor: std::sync::OnceLock<crate::autocomplete::Autocomplete>,
+}
+
+impl Suggesters {
+    fn for_mode(&self, index: &Index, mode: search::SearchMode) -> &crate::autocomplete::Autocomplete {
+        use crate::autocomplete::Autocomplete;
+        use search::SearchMode;
+        let onion = |doc| index.web.get(doc).map(|page| page.is_onion());
+        match mode {
+            SearchMode::Both => self.all.get_or_init(|| Autocomplete::build(index)),
+            SearchMode::Web => {
+                self.web.get_or_init(|| Autocomplete::build_from(index, |doc| onion(doc) == Some(false)))
+            }
+            SearchMode::Local => {
+                self.local.get_or_init(|| Autocomplete::build_from(index, |doc| onion(doc).is_none()))
+            }
+            SearchMode::Tor => {
+                self.tor.get_or_init(|| Autocomplete::build_from(index, |doc| onion(doc) == Some(true)))
+            }
+        }
+    }
+}
+
+/// Everything derived from one saved state of the index. Requests hold the
+/// snapshot they started with, and cached results are dropped together with
+/// the index they came from.
+struct Snapshot {
+    index: Index,
+    suggesters: Suggesters,
+    results: crate::api::result_cache::ResultCache<Arc<String>>,
+}
+
+impl Snapshot {
+    fn new(index: Index) -> Self {
+        Snapshot {
+            suggesters: Suggesters::default(),
+            index,
+            results: crate::api::result_cache::ResultCache::new(500, std::time::Duration::from_secs(30)),
+        }
+    }
+}
+
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+/// The index being served, replaced whenever `nexus index`, `watch` or
+/// `crawl` saves a new one, so a running server never needs a restart.
+struct LiveIndex {
+    path: PathBuf,
+    current: std::sync::RwLock<Arc<Snapshot>>,
+    stamp: std::sync::Mutex<FileStamp>,
+}
+
+impl LiveIndex {
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn stamp_of(path: &std::path::Path) -> FileStamp {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    fn open(path: PathBuf) -> Result<Self> {
+        // Taken before loading: a save in between is then seen as a change.
+        let stamp = Self::stamp_of(&path);
+        let index = if crate::storage::exists(&path) {
+            crate::storage::load(&path)?
+        } else {
+            Index::new()
+        };
+        Ok(LiveIndex {
+            path,
+            current: std::sync::RwLock::new(Arc::new(Snapshot::new(index))),
+            stamp: std::sync::Mutex::new(stamp),
+        })
+    }
+
+    fn current(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Loads the index file again if it has changed. The old index keeps
+    /// serving while the new one loads, and stays if loading fails.
+    fn refresh(&self) -> bool {
+        let stamp = Self::stamp_of(&self.path);
+        let mut known = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
+        if stamp.is_none() || *known == stamp {
+            return false;
+        }
+        *known = stamp;
+        match crate::storage::load(&self.path) {
+            Ok(index) => {
+                let snapshot = Arc::new(Snapshot::new(index));
+                info!("serving updated index with {} documents", snapshot.index.document_count());
+                *self.current.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                true
+            }
+            Err(e) => {
+                log::warn!("keeping the previous index: cannot read the new one: {e}");
+                false
+            }
+        }
+    }
+
+    fn follow(live: Arc<Self>) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Self::CHECK_INTERVAL);
+            live.refresh();
+        });
+    }
+}
+
 /// Starts the search API server on `bind` (e.g. `"127.0.0.1:8080"`),
 /// serving from the index and configuration currently on disk. Blocks the
 /// current thread forever (or until the process is killed).
 pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Result<()> {
-    let index = if crate::storage::exists(&config.index_path) {
-        crate::storage::load(&config.index_path)?
-    } else {
-        Index::new()
-    };
-    let index = Arc::new(index);
+    let live = Arc::new(LiveIndex::open(config.index_path.clone())?);
+    LiveIndex::follow(Arc::clone(&live));
     let content_cache = Arc::new(ContentCache::new(config.content_cache_dir.clone()));
     let ranking = Arc::new(config.ranking.clone());
 
-    // Build autocomplete index once on startup
-    let mut doc_frequencies: HashMap<String, u32> = HashMap::new();
-    for (term, term_id) in index.vocabulary.iter() {
-        if let Some(list) = index.inverted.postings_for(term_id) {
-            doc_frequencies.insert(term.to_string(), list.document_frequency() as u32);
-        }
-    }
-    let autocomplete = Arc::new(crate::autocomplete::Autocomplete::build(&index.vocabulary, &doc_frequencies));
-    let frontend_dir = find_frontend_dir();
+    let frontend_dir = frontend_override_dir();
 
     // Wired for real, into the actual request loop below (not just
-    // constructed and left unused): a TTL+LRU cache in front of search
-    // execution, a bounded-concurrency admission gate on the expensive
-    // search path, and a Prometheus-style metrics registry.
-    let result_cache: Arc<crate::api::result_cache::ResultCache<Arc<String>>> =
-        Arc::new(crate::api::result_cache::ResultCache::new(500, std::time::Duration::from_secs(30)));
+    // constructed and left unused): a bounded-concurrency admission gate on
+    // the expensive search path, and a Prometheus-style metrics registry.
+    // The TTL+LRU cache in front of search execution lives in `Snapshot`.
     let search_queue = Arc::new(crate::api::request_queue::RequestQueue::new(
         "search",
         SEARCH_QUEUE_MAX_CONCURRENT,
@@ -362,6 +476,8 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Res
         config.clicks_path.clone(),
         config.personal_model_path.clone(),
     ));
+
+    let config = Arc::new(config.clone());
 
     let server = Server::http(bind)
         .map_err(|e| crate::error::NexusError::Other(format!("failed to bind {bind}: {e}")))?;
@@ -373,32 +489,30 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>) -> Res
     println!("  GET /metrics");
     println!("  GET /opensearch.xml");
     if let Some(ref dir) = frontend_dir {
-        println!("  Serving frontend files from {}", dir.display());
+        println!("  Web interface: http://{bind}/ (files from {})", dir.display());
     } else {
-        println!("  Warning: frontend directory not found");
+        println!("  Web interface: http://{bind}/");
     }
 
     for request in server.incoming_requests() {
-        let index = Arc::clone(&index);
+        let snapshot = live.current();
         let content_cache = Arc::clone(&content_cache);
         let ranking = Arc::clone(&ranking);
         let rate_limiter = Arc::clone(&rate_limiter);
-        let autocomplete = Arc::clone(&autocomplete);
-        let result_cache = Arc::clone(&result_cache);
         let search_queue = Arc::clone(&search_queue);
         let metrics = Arc::clone(&metrics);
         let personalization_cache = Arc::clone(&personalization_cache);
-        let config = config.clone();
+        let config = Arc::clone(&config);
         let f_dir = frontend_dir.clone();
         std::thread::spawn(move || {
             handle_request(
                 request,
-                &index,
+                &snapshot.index,
                 &content_cache,
                 &ranking,
                 &rate_limiter,
-                &autocomplete,
-                &result_cache,
+                &snapshot.suggesters,
+                &snapshot.results,
                 &search_queue,
                 &metrics,
                 &personalization_cache,
@@ -417,7 +531,7 @@ fn handle_request(
     content_cache: &ContentCache,
     ranking: &crate::config::RankingConfig,
     rate_limiter: &RateLimiter,
-    autocomplete: &crate::autocomplete::Autocomplete,
+    suggesters: &Suggesters,
     result_cache: &crate::api::result_cache::ResultCache<Arc<String>>,
     search_queue: &crate::api::request_queue::RequestQueue,
     metrics: &crate::observability::MetricsRegistry,
@@ -429,18 +543,13 @@ fn handle_request(
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
     debug!("request: {} {}", request.method(), url);
-    // Existing response branches attach CORS only when this vector is
-    // non-empty. Clone and clear it for an absent or disallowed Origin so
-    // those branches cannot emit an accidental wildcard response.
-    let mut request_config = config.clone();
+    // `None` for an absent or disallowed Origin, in which case no CORS
+    // headers may be sent.
     let cors_value = allowed_cors_value(
         header_value(&request, "Origin"),
-        &request_config.security.cors_allowed_origins,
+        &config.security.cors_allowed_origins,
     );
-    if cors_value.is_none() {
-        request_config.security.cors_allowed_origins.clear();
-    }
-    let config = &request_config;
+    let send_cors = cors_value.is_some();
     let json_header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
         .expect("static header is always valid");
     let xml_header = Header::from_bytes(
@@ -457,7 +566,7 @@ fn handle_request(
 
     if request.method() == &Method::Options {
         let mut response = Response::empty(204);
-        if !config.security.cors_allowed_origins.is_empty() {
+        if send_cors {
             response = response
                 .with_header(cors_header)
                 .with_header(
@@ -487,7 +596,7 @@ fn handle_request(
         let mut response = Response::from_string(body)
             .with_status_code(405)
             .with_header(json_header);
-        if !config.security.cors_allowed_origins.is_empty() {
+        if send_cors {
             response = response.with_header(cors_header);
         }
         let _ = request.respond(response);
@@ -502,7 +611,7 @@ fn handle_request(
         let mut response = Response::from_string(body)
             .with_status_code(401)
             .with_header(json_header);
-        if !config.security.cors_allowed_origins.is_empty() {
+        if send_cors {
             response = response.with_header(cors_header);
         }
         let _ = request.respond(response);
@@ -517,7 +626,7 @@ fn handle_request(
             let text_header = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; version=0.0.4"[..])
                 .expect("static header is always valid");
             let mut response = Response::from_string(body).with_header(text_header);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -538,7 +647,7 @@ fn handle_request(
             })
             .to_string();
             let mut response = Response::from_string(body).with_header(json_header);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -555,7 +664,7 @@ fn handle_request(
                 .unwrap_or_else(|| "http://localhost:8080".to_string());
             let xml = opensearch::generate_opensearch_xml(&bind);
             let mut response = Response::from_string(xml).with_header(xml_header);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -567,7 +676,12 @@ fn handle_request(
                 .get("limit")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8);
-            let suggestions = autocomplete.suggest(&prefix, limit);
+            // The same default as `/search`.
+            let mode = params
+                .get("mode")
+                .map(|mode| search::SearchMode::from_query_param(mode))
+                .unwrap_or_default();
+            let suggestions = suggesters.for_mode(index, mode).suggest(&prefix, limit);
 
             #[derive(Serialize)]
             struct SuggestResponse {
@@ -575,7 +689,7 @@ fn handle_request(
             }
             let body = serde_json::to_string(&SuggestResponse { suggestions }).unwrap_or_default();
             let mut response = Response::from_string(body).with_header(json_header);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -589,7 +703,7 @@ fn handle_request(
                 let mut response = Response::from_string(body)
                     .with_status_code(429)
                     .with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -607,7 +721,7 @@ fn handle_request(
                 let mut response = Response::from_string(body)
                     .with_status_code(400)
                     .with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -619,14 +733,14 @@ fn handle_request(
                 let mut response = Response::from_string(body)
                     .with_status_code(400)
                     .with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
                 return;
             }
 
-            let bang_table = crate::bangs::BangTable::from_builtin();
+            let bang_table = crate::bangs::BangTable::builtin();
             if let Some(bang_match) = bang_table.resolve(&q) {
                 info!("bang matched: {} -> {}", bang_match.name, bang_match.url);
                 let location_header =
@@ -651,7 +765,7 @@ fn handle_request(
                 ))
                 .with_status_code(302)
                 .with_header(location_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -678,7 +792,7 @@ fn handle_request(
                 let mut response = Response::from_string(body)
                     .with_status_code(400)
                     .with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -699,7 +813,7 @@ fn handle_request(
             if let Some(cached_body) = result_cache.get(&cache_key) {
                 metrics.counter("search_cache_hits_total").inc();
                 let mut response = Response::from_string(cached_body.as_str().to_string()).with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -722,7 +836,7 @@ fn handle_request(
                     let mut response = Response::from_string(body)
                         .with_status_code(503)
                         .with_header(json_header);
-                    if !config.security.cors_allowed_origins.is_empty() {
+                    if send_cors {
                         response = response.with_header(cors_header);
                     }
                     let _ = request.respond(response);
@@ -760,7 +874,7 @@ fn handle_request(
                         .with_header(json_header)
                 }
             };
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 http_response = http_response.with_header(cors_header);
             }
             let _ = request.respond(http_response);
@@ -815,8 +929,14 @@ fn handle_request(
                         _ => "application/octet-stream",
                     };
                     let header = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()).unwrap();
-                    let mut response = Response::from_data(content).with_header(header);
-                    if !config.security.cors_allowed_origins.is_empty() {
+                    // Indexed files are untrusted. The sandbox keeps a saved
+                    // web page from running scripts as if it were part of
+                    // Nexus, where it could read other indexed files.
+                    let mut response = Response::from_data(content)
+                        .with_header(header)
+                        .with_header(static_header("Content-Security-Policy", "sandbox"))
+                        .with_header(static_header("X-Content-Type-Options", "nosniff"));
+                    if send_cors {
                         response = response.with_header(cors_header);
                     }
                     let _ = request.respond(response);
@@ -824,12 +944,46 @@ fn handle_request(
                 }
             }
             let mut response = Response::from_string("File Not Found").with_status_code(404);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
+                response = response.with_header(cors_header);
+            }
+            let _ = request.respond(response);
+        }
+        "/view" => {
+            // The text Nexus stored when it crawled a page.
+            let params = parse_query_string(query);
+            let cached = params
+                .get("url")
+                .and_then(|url| index.store.id_for_path(std::path::Path::new(url)))
+                .filter(|id| index.web.get(*id).is_some())
+                .and_then(|id| content_cache.load(id).ok());
+            let mut response = match cached {
+                Some(text) => Response::from_string(text),
+                None => Response::from_string("No cached copy of this page.").with_status_code(404),
+            }
+            .with_header(static_header("Content-Type", "text/plain; charset=utf-8"))
+            .with_header(static_header("X-Content-Type-Options", "nosniff"));
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
         }
         "/open" => {
+            // This starts a program on the machine running Nexus, so only
+            // that machine's own user may ask for it, and not through a link
+            // or image on some other website.
+            if !may_open_files(request.remote_addr(), header_value(&request, "Sec-Fetch-Site")) {
+                let body = serde_json::to_string(&ApiError {
+                    error: "files can only be opened from the computer Nexus runs on".to_string(),
+                })
+                .unwrap_or_default();
+                let mut response = Response::from_string(body).with_status_code(403).with_header(json_header);
+                if send_cors {
+                    response = response.with_header(cors_header);
+                }
+                let _ = request.respond(response);
+                return;
+            }
             let params = parse_query_string(query);
             let requested = params.get("path").cloned().unwrap_or_default();
             if requested.is_empty() {
@@ -838,7 +992,7 @@ fn handle_request(
                 })
                 .unwrap_or_default();
                 let mut response = Response::from_string(body).with_status_code(400).with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -851,7 +1005,7 @@ fn handle_request(
                 })
                 .unwrap_or_default();
                 let mut response = Response::from_string(body).with_status_code(404).with_header(json_header);
-                if !config.security.cors_allowed_origins.is_empty() {
+                if send_cors {
                     response = response.with_header(cors_header);
                 }
                 let _ = request.respond(response);
@@ -862,7 +1016,7 @@ fn handle_request(
                 Ok(()) => {
                     let body = serde_json::json!({"status": "opened", "path": file_path.to_string_lossy()}).to_string();
                     let mut response = Response::from_string(body).with_header(json_header);
-                    if !config.security.cors_allowed_origins.is_empty() {
+                    if send_cors {
                         response = response.with_header(cors_header);
                     }
                     let _ = request.respond(response);
@@ -870,37 +1024,35 @@ fn handle_request(
                 Err(e) => {
                     let body = serde_json::to_string(&ApiError { error: e }).unwrap_or_default();
                     let mut response = Response::from_string(body).with_status_code(500).with_header(json_header);
-                    if !config.security.cors_allowed_origins.is_empty() {
+                    if send_cors {
                         response = response.with_header(cors_header);
                     }
                     let _ = request.respond(response);
                 }
             }
         }
-        "/" | "/index.html" | "/style.css" | "/app.js" => {
-            if let Some(ref dir) = frontend_dir {
-                let file_name = if path == "/" { "index.html" } else { &path[1..] };
-                let file_path = dir.join(file_name);
-                if file_path.exists() {
-                    if let Ok(content) = std::fs::read(&file_path) {
-                        let content_type = match file_name {
-                            "index.html" => "text/html; charset=utf-8",
-                            "style.css" => "text/css; charset=utf-8",
-                            "app.js" => "application/javascript; charset=utf-8",
-                            _ => "application/octet-stream",
-                        };
-                        let header = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()).unwrap();
-                        let mut response = Response::from_data(content).with_header(header);
-                        if !config.security.cors_allowed_origins.is_empty() {
-                            response = response.with_header(cors_header);
-                        }
-                        let _ = request.respond(response);
-                        return;
-                    }
-                }
+        path if assets::find(path).is_some() => {
+            let asset = assets::find(path).expect("checked by the match guard");
+            let content = asset.load(frontend_dir.as_deref());
+            let etag = assets::etag(&content);
+            let unchanged = header_value(&request, "If-None-Match") == Some(etag.as_str());
+            let mut response = if unchanged {
+                Response::from_data(Vec::new()).with_status_code(304)
+            } else {
+                Response::from_data(content.into_owned())
             }
-            let mut response = Response::from_string("Not Found").with_status_code(404);
-            if !config.security.cors_allowed_origins.is_empty() {
+            .with_header(static_header("Content-Type", asset.content_type))
+            .with_header(static_header("ETag", &etag))
+            // "no-cache" lets the browser keep the file but makes it ask
+            // whether it is still current, which costs one tiny 304.
+            .with_header(static_header("Cache-Control", "no-cache"))
+            .with_header(static_header("X-Content-Type-Options", "nosniff"))
+            .with_header(static_header("Referrer-Policy", "no-referrer"))
+            .with_header(static_header(
+                "Content-Security-Policy",
+                assets::CONTENT_SECURITY_POLICY,
+            ));
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -913,7 +1065,7 @@ fn handle_request(
             let mut response = Response::from_string(body)
                 .with_status_code(404)
                 .with_header(json_header);
-            if !config.security.cors_allowed_origins.is_empty() {
+            if send_cors {
                 response = response.with_header(cors_header);
             }
             let _ = request.respond(response);
@@ -950,9 +1102,7 @@ fn run_search(
     // Parse and apply frontend filters to search AST
     let mut filter_nodes = Vec::new();
     if let Some(filetype) = params.get("filetype") {
-        if !filetype.is_empty() {
-            filter_nodes.push(QueryNode::FilterExt(filetype.to_lowercase()));
-        }
+        filter_nodes.extend(filetype_filter(filetype));
     }
     if let Some(site) = params.get("site") {
         if !site.is_empty() {
@@ -1050,7 +1200,13 @@ fn run_search(
                 None => std::fs::read_to_string(&r.path).ok(),
             };
             let snippet_text = content
-                .map(|c| snippet::generate_from_content(&c, &terms).text)
+                .map(|c| {
+                    // Saved pages start with their title, which the result
+                    // already shows above the excerpt.
+                    let body = c.trim_start();
+                    let body = web_meta.and_then(|_| body.strip_prefix(r.file_name.trim())).unwrap_or(body);
+                    snippet::generate_from_content(body, &terms).text
+                })
                 .unwrap_or_default();
 
             let extension = metadata.map(|m| m.extension.clone()).unwrap_or_default();
@@ -1066,10 +1222,6 @@ fn run_search(
             } else {
                 format!("/view/{}", urlencoding::encode(&r.path.to_string_lossy()))
             };
-
-            let favicon = web_meta.map(|m| {
-                format!("https://www.google.com/s2/favicons?domain={}", m.domain)
-            });
 
             let reliability = web_meta.map(|m| {
                 crate::ranking::reliability::compute(m, m.in_degree(), index.web.len(), ranking)
@@ -1087,7 +1239,6 @@ fn run_search(
                 is_onion: r.is_onion,
                 source_type: if r.is_web { "web".to_string() } else { "fs".to_string() },
                 domain: web_meta.map(|m| m.domain.clone()),
-                favicon,
                 size: size_str,
                 date: date_str,
                 filetype: extension,
@@ -1277,19 +1428,20 @@ fn resolve_indexed_path(index: &Index, raw_path_param: &str) -> Option<PathBuf> 
     }
 }
 
-/// Opens `path` in the OS's default application for its file type:
-/// `xdg-open` on Linux, `open` on macOS, `cmd /C start` on Windows.
+/// Opens `path` in the OS's default application for its file type.
 fn open_in_default_app(path: &std::path::Path) -> std::result::Result<(), String> {
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(path).spawn()
+    let launcher = if cfg!(target_os = "macos") {
+        "open"
     } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
+        // Not `cmd /C start`: cmd would run whatever follows an `&` in a
+        // file name as a command.
+        "explorer"
+    } else if cfg!(target_os = "android") {
+        "termux-open"
     } else {
-        std::process::Command::new("xdg-open").arg(path).spawn()
+        "xdg-open"
     };
+    let result = std::process::Command::new(launcher).arg(path).spawn();
 
     match result {
         Ok(mut child) => {
@@ -1554,6 +1706,67 @@ mod tests {
         assert!(is_protected_api_path("/view/tmp-file"));
         assert!(!is_protected_api_path("/health"));
         assert!(!is_protected_api_path("/app.js"));
+    }
+
+    #[test]
+    fn server_picks_up_a_newly_saved_index_and_survives_a_broken_one() {
+        let dir = std::env::temp_dir().join(format!("nexus-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.bin");
+        let live = LiveIndex::open(path.clone()).unwrap();
+        assert_eq!(live.current().index.document_count(), 0);
+        assert!(!live.refresh(), "nothing saved yet");
+
+        let (index, file) = index_with_local_file();
+        crate::storage::save(&index, &path).unwrap();
+        let before = live.current();
+        assert!(live.refresh());
+        assert_eq!(live.current().index.document_count(), 1);
+        assert_eq!(before.index.document_count(), 0, "running requests keep their snapshot");
+        assert!(!live.refresh(), "unchanged file is not loaded again");
+
+        std::fs::write(&path, b"not an index").unwrap();
+        assert!(!live.refresh());
+        assert_eq!(live.current().index.document_count(), 1);
+        let _ = std::fs::remove_file(file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_suggestions_never_contain_words_from_local_files() {
+        let (mut index, file) = index_with_local_file();
+        index_web_document(&mut index, "https://example.com/", "Hello page", "hedgehog hello");
+        let suggesters = Suggesters::default();
+        let suggest = |mode| suggesters.for_mode(&index, mode).suggest("h", 10);
+        assert_eq!(suggest(search::SearchMode::Web), ["hedgehog", "hello"]);
+        assert_eq!(suggest(search::SearchMode::Local), ["hello"]);
+        assert!(suggest(search::SearchMode::Tor).is_empty());
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_local_user_may_open_files() {
+        let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        let phone: std::net::SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        assert!(may_open_files(Some(&local), None));
+        assert!(may_open_files(Some(&mapped), Some("same-origin")));
+        assert!(!may_open_files(Some(&local), Some("cross-site")));
+        assert!(!may_open_files(Some(&phone), Some("same-origin")));
+        assert!(!may_open_files(None, None));
+    }
+
+    #[test]
+    fn filetype_parameter_accepts_one_or_several_extensions() {
+        assert_eq!(filetype_filter(" , "), None);
+        assert_eq!(filetype_filter(".PDF"), Some(QueryNode::FilterExt("pdf".into())));
+        assert_eq!(
+            filetype_filter("rs, py"),
+            Some(QueryNode::Or(vec![
+                QueryNode::FilterExt("rs".into()),
+                QueryNode::FilterExt("py".into()),
+            ]))
+        );
     }
 
     #[test]
