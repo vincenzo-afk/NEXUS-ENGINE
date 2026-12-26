@@ -22,12 +22,15 @@ use std::hash::{Hash, Hasher};
 const SHINGLE_SIZE: usize = 5;
 
 /// Two fingerprints whose Hamming distance is at or below this threshold
-/// are considered near-duplicates. In a 64-bit fingerprint, a threshold
-/// around 15-20 bits (roughly a quarter of the bits) catches real
-/// duplicates — the same article with a different ad banner or a handful
-/// of edits — while still clearly separating unrelated content, which
-/// typically differs in 28+ bits.
-pub const SIMHASH_DUPLICATE_THRESHOLD: u32 = 18;
+/// are considered near-duplicates.
+///
+/// Every new page is compared with every known one, so the threshold has to
+/// hold up against chance: fingerprints of unrelated pages differ in 32 bits
+/// on average, yet one pair in about 3,200 differs in 18 or fewer, which in
+/// an index of 700 pages would discard one new page in five. For 6 bits it is
+/// less than one pair in a hundred billion, while a copy of an article with a
+/// different banner still falls within it.
+pub const SIMHASH_DUPLICATE_THRESHOLD: u32 = 6;
 
 /// A 64-bit SimHash fingerprint of a document's content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +211,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrelated_pages_are_not_mistaken_for_duplicates_in_a_large_index() {
+        // Deterministic pseudo-random articles with nothing in common.
+        let mut state = 1u64;
+        let mut word = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            format!("w{}", (state >> 33) % 5000)
+        };
+        let prints: Vec<SimHash> = (0..1500)
+            .map(|_| SimHash::compute(&(0..80).map(|_| word()).collect::<Vec<_>>().join(" ")))
+            .collect();
+        for (i, a) in prints.iter().enumerate() {
+            assert!(prints[..i].iter().all(|b| !a.is_near_duplicate_of(b)));
+        }
+    }
+
+    #[test]
+    fn a_long_article_with_another_banner_is_still_a_duplicate() {
+        let article: String = (0..600).map(|i| format!("word{} ", i * 7919 % 1000)).collect();
+        let a = SimHash::compute(&format!("Subscribe now for updates {article}"));
+        let b = SimHash::compute(&format!("Holiday sale ends on Friday {article}"));
+        assert!(a.is_near_duplicate_of(&b), "{} bits apart", a.hamming_distance(&b));
+    }
+
+    #[test]
     fn identical_text_hashes_identically() {
         let a = SimHash::compute("The quick brown fox jumps over the lazy dog");
         let b = SimHash::compute("The quick brown fox jumps over the lazy dog");
@@ -216,7 +243,9 @@ mod tests {
     }
 
     #[test]
-    fn near_identical_text_is_near_duplicate() {
+    fn a_short_text_with_a_banner_stays_closer_than_unrelated_text() {
+        // Too short to be called a duplicate safely: the banner is a quarter
+        // of it. Longer pages are covered by the test above.
         let original = "Rust is a systems programming language that runs blazingly fast, \
              prevents segfaults, and guarantees thread safety. Many developers \
              love its expressive type system and ownership model.";
@@ -227,11 +256,7 @@ mod tests {
 
         let a = SimHash::compute(original);
         let b = SimHash::compute(with_ad_banner);
-        assert!(
-            a.is_near_duplicate_of(&b),
-            "distance was {}",
-            a.hamming_distance(&b)
-        );
+        assert!(a.hamming_distance(&b) < 20, "distance was {}", a.hamming_distance(&b));
     }
 
     #[test]

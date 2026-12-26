@@ -368,15 +368,18 @@ fn search_with_personalization(
 }
 
 /// Whether a lowercase page title consists of exactly the query's words, not
-/// counting a site name after a separator ("language - wikipedia").
+/// counting a site name after a separator ("language - wikipedia") or a
+/// qualifier in brackets ("python (programming language)").
 fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q str> + Clone) -> bool {
-    let subject = [" - ", " | ", " — ", " – ", " · "]
-        .iter()
-        .filter_map(|separator| title.find(separator))
-        .min()
-        .map_or(title, |end| &title[..end]);
-    let words = subject.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
-    words.clone().count() == terms.len() && words.clone().all(|word| terms.clone().any(|term| term == word))
+    let up_to = |separators: &[&str], text: &str| {
+        separators.iter().filter_map(|separator| text.find(separator)).min().unwrap_or(text.len())
+    };
+    let subject = &title[..up_to(&[" - ", " | ", " — ", " – ", " · "], title)];
+    let unqualified = &subject[..up_to(&[" ("], subject)];
+    [subject, unqualified].iter().any(|subject| {
+        let words = subject.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+        words.clone().count() == terms.len() && words.clone().all(|word| terms.clone().any(|term| term == word))
+    })
 }
 
 /// Whether the query asks for particular sites. Such a search is meant to
@@ -847,6 +850,7 @@ mod tests {
         let is = |title, terms: &[&'static str]| title_is_query(title, terms.iter().copied());
         assert!(is("language - wikipedia", &["language"]));
         assert!(is("rust (programming language) | docs", &["language", "programming", "rust"]));
+        assert!(is("rust (programming language)", &["rust"]));
         assert!(!is("english language - wikipedia", &["language"]));
         assert!(!is("languages", &["language"]));
         assert!(!is("language", &["english", "language"]));

@@ -53,7 +53,7 @@ safety_block_threshold = 0.6000000238418579
 
 [web_crawl]
 user_agent = "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"
-max_pages = 500
+max_pages = 600
 max_depth = 2
 default_delay_millis = 1000
 timeout_seconds = 12
@@ -102,7 +102,7 @@ allowed_domains = [
     "archive.org",
 ]
 max_page_size_bytes = 4194304
-max_pages_per_domain = 14
+max_pages_per_domain = 16
 discover_sitemaps = false
 discover_feeds = false
 onion_only = false
