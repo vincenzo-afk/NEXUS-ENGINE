@@ -28,6 +28,12 @@ Article texts are from the English Wikipedia (CC BY-SA 4.0), shortened, and ever
 result links to its article. Official websites and their descriptions are from
 Wikidata (CC0).
 
+## Speed
+
+`vercel.json` runs the server in Mumbai (`bom1`); change `regions` if most visitors
+are elsewhere. Search results and the interface carry headers that let Vercel answer
+repeated requests from its own cache, which every deployment empties.
+
 ## API keys
 
 `POST /api/keys` hands out keys for programs and AI agents. Nexus stores none of

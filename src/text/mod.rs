@@ -7,7 +7,7 @@ mod normalizer;
 mod stopwords;
 mod tokenizer;
 
-pub use forms::other_forms;
+pub use forms::{is_synonym, other_forms};
 pub use normalizer::normalize;
 pub use stopwords::{is_question_word, is_stopword};
 pub use tokenizer::{tokenize, words, Token};

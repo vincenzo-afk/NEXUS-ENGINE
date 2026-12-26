@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.5.1",
+    "date": "2026-12-26",
+    "changes": [
+      "Faster: repeated searches are answered from a server near you.",
+      "Words with the same meaning find each other: \"best movies 2026\" also finds films.",
+      "Adult subjects no longer show up first in searches that did not ask for them."
+    ]
+  },
+  {
     "version": "0.5.0",
     "date": "2026-12-26",
     "changes": [

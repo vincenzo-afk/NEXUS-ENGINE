@@ -482,6 +482,16 @@ impl ServeOptions {
         }
         params
     }
+
+    /// How long search results may be kept. Those of a public server are the
+    /// same for everyone until it is deployed again, which empties the cache
+    /// of the network in front of it.
+    fn caching(&self) -> tiny_http::Header {
+        static_header(
+            "Cache-Control",
+            if self.public { "public, max-age=300, s-maxage=86400" } else { "no-store" },
+        )
+    }
 }
 
 /// Returns the client identity used by the per-client rate limiter: the
@@ -656,6 +666,12 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, option
     } else {
         println!("  Web interface: http://{bind}/");
     }
+
+    // By the time someone has typed a query, suggestions are ready.
+    let first = live.current();
+    std::thread::spawn(move || {
+        first.suggesters.for_mode(&first.index, search::SearchMode::Web);
+    });
 
     for request in server.incoming_requests() {
         let snapshot = live.current();
@@ -897,7 +913,8 @@ fn handle_request(
                 suggestions: Vec<String>,
             }
             let body = serde_json::to_string(&SuggestResponse { suggestions }).unwrap_or_default();
-            let mut response = Response::from_string(body).with_header(json_header);
+            let mut response =
+                Response::from_string(body).with_header(json_header).with_header(options.caching());
             if send_cors {
                 response = response.with_header(cors_header);
             }
@@ -1021,7 +1038,9 @@ fn handle_request(
             let cache_key = crate::api::result_cache::cache_key(&q, offset, limit, &cache_extra);
             if let Some(cached_body) = result_cache.get(&cache_key) {
                 metrics.counter("search_cache_hits_total").inc();
-                let mut response = Response::from_string(cached_body.as_str().to_string()).with_header(json_header);
+                let mut response = Response::from_string(cached_body.as_str().to_string())
+                    .with_header(json_header)
+                    .with_header(options.caching());
                 if send_cors {
                     response = response.with_header(cors_header);
                 }
@@ -1080,6 +1099,7 @@ fn handle_request(
                     result_cache.put(cache_key, Arc::new(serialized.clone()));
                     Response::from_string(serialized)
                         .with_header(json_header)
+                        .with_header(options.caching())
                 }
                 Err(e) => {
                     metrics.counter("search_errors_total").inc();
@@ -1264,6 +1284,12 @@ fn handle_request(
             // "no-cache" lets the browser keep the file but makes it ask
             // whether it is still current, which costs one tiny 304.
             .with_header(static_header("Cache-Control", "no-cache"))
+            // Vercel empties its cache with each deployment, so it need not
+            // ask. It removes this header.
+            .with_header(static_header(
+                "Vercel-CDN-Cache-Control",
+                if options.public { "max-age=86400" } else { "no-store" },
+            ))
             .with_header(static_header("X-Content-Type-Options", "nosniff"))
             .with_header(static_header("Referrer-Policy", "no-referrer"))
             .with_header(static_header(
