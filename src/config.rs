@@ -78,6 +78,10 @@ pub struct RankingConfig {
     /// Set above `1.0` to disable safety filtering at search time
     /// (crawl-time filtering in `web::crawler` still applies).
     pub safety_block_threshold: f32,
+    /// Sites the person searching asked to see first. Set for each request,
+    /// never read from or written to the settings file.
+    #[serde(skip)]
+    pub preferred_domains: Vec<String>,
 }
 
 impl Default for RankingConfig {
@@ -109,6 +113,7 @@ impl Default for RankingConfig {
             .map(|s| s.to_string())
             .collect(),
             spam_domains: HashSet::new(),
+            preferred_domains: Vec::new(),
         }
     }
 }

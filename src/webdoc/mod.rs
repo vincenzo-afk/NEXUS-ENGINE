@@ -98,6 +98,14 @@ pub struct PolicyFlagRecord {
 }
 
 impl WebPageMeta {
+    /// `true` for hidden-service pages, which only open in Tor Browser.
+    pub fn is_onion(&self) -> bool {
+        self.url
+            .as_bytes()
+            .windows(6)
+            .any(|window| window.eq_ignore_ascii_case(b".onion"))
+    }
+
     /// Number of distinct pages linking to this one.
     pub fn in_degree(&self) -> usize {
         self.incoming.len()
@@ -113,7 +121,7 @@ impl WebPageMeta {
 /// lookup incremental re-crawls and link resolution need.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WebMetaStore {
-    meta: HashMap<DocId, WebPageMeta>,
+    meta: crate::index::compact::DocMap<WebPageMeta>,
     url_to_id: HashMap<String, DocId>,
 }
 
@@ -146,13 +154,7 @@ impl WebMetaStore {
 
     /// Looks up metadata by document ID.
     pub fn get(&self, doc_id: DocId) -> Option<&WebPageMeta> {
-        let result = self.meta.get(&doc_id);
-        debug!(
-            "WebMetaStore::get(doc_id={}) -> {}",
-            doc_id,
-            if result.is_some() { "hit" } else { "miss" }
-        );
-        result
+        self.meta.get(&doc_id)
     }
 
     /// Mutable lookup by document ID.
@@ -210,6 +212,26 @@ pub fn build_incoming_links(store: &mut WebMetaStore) {
     debug!("incoming links built");
 }
 
+/// The part of a domain name that belongs to one owner: `rust-lang.org` for
+/// `doc.rust-lang.org`, `bbc.co.uk` for `news.bbc.co.uk`. Goes by the usual
+/// shape of names rather than the full public suffix list, which is enough
+/// for grouping results.
+pub fn site_of(domain: &str) -> &str {
+    let mut dots = domain.rmatch_indices('.').map(|(at, _)| at);
+    let (Some(last), Some(second)) = (dots.next(), dots.next()) else { return domain };
+    let shared_suffix = domain.len() - last == 3
+        && matches!(&domain[second + 1..last], "co" | "com" | "org" | "net" | "gov" | "ac" | "edu");
+    let owner_starts_after = if shared_suffix { dots.next() } else { Some(second) };
+    owner_starts_after.map_or(domain, |at| &domain[at + 1..])
+}
+
+/// Whether `domain` is `site` itself or one of its subdomains.
+pub fn is_domain_or_subdomain(domain: &str, site: &str) -> bool {
+    domain
+        .strip_suffix(site)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +256,20 @@ mod tests {
             pagerank: 1.0,
             spam_score: 0.0,
             policy_flag: None,
+        }
+    }
+
+    #[test]
+    fn site_of_groups_subdomains_under_their_owner() {
+        for (domain, site) in [
+            ("doc.rust-lang.org", "rust-lang.org"),
+            ("rust-lang.org", "rust-lang.org"),
+            ("a.b.example.com", "example.com"),
+            ("news.bbc.co.uk", "bbc.co.uk"),
+            ("bbc.co.uk", "bbc.co.uk"),
+            ("localhost", "localhost"),
+        ] {
+            assert_eq!(site_of(domain), site);
         }
     }
 

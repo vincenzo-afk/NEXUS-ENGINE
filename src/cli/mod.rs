@@ -220,6 +220,17 @@ pub enum Commands {
         /// Address to bind to.
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
+
+        /// Serve the public: only crawled web pages are searchable, and
+        /// local files, metrics and file opening are unavailable.
+        #[arg(long)]
+        public: bool,
+
+        /// Header your reverse proxy puts the visitor's address in (for
+        /// example `x-forwarded-for`), used for rate limiting. Set this only
+        /// if every request passes through that proxy.
+        #[arg(long, value_name = "HEADER")]
+        client_ip_header: Option<String>,
     },
 
     /// Answer a question with an AI-generated, citation-grounded summary

@@ -98,14 +98,7 @@ impl NexusWasm {
     /// Autocomplete suggestions for a prefix. Returns a JSON array of term strings.
     pub fn autocomplete(&self, prefix: &str, limit: usize) -> Result<JsValue, JsValue> {
         let idx = self.index.borrow();
-        let mut freqs = std::collections::HashMap::new();
-        for (term, id) in idx.vocabulary.iter() {
-            if let Some(list) = idx.inverted.postings_for(id) {
-                freqs.insert(term.to_string(), list.document_frequency() as u32);
-            }
-        }
-
-        let ac = Autocomplete::build(&idx.vocabulary, &freqs);
+        let ac = Autocomplete::build(&idx);
         let suggestions = ac.suggest(prefix, limit);
         let json = serde_json::to_string(&suggestions)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -161,7 +154,7 @@ impl NexusWasm {
             let mut data = vec![0u8; uint8.length() as usize];
             uint8.copy_to(&mut data);
 
-            let loaded: Index = bincode::deserialize(&data)
+            let loaded: Index = crate::storage::decode_payload(&data)
                 .map_err(|e| JsValue::from_str(&format!("deserialize failed: {:?}", e)))?;
 
             let mut idx = index_rc.borrow_mut();

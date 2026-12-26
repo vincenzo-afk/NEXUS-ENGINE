@@ -185,7 +185,7 @@ mod tests {
         {
             let cursor = std::io::Cursor::new(&mut buf);
             let mut writer = zip::ZipWriter::new(cursor);
-            let options = zip::write::FileOptions::default();
+            let options = zip::write::SimpleFileOptions::default();
             for (name, content) in entries {
                 writer.start_file(*name, options).unwrap();
                 std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();

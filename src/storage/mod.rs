@@ -8,6 +8,7 @@
 //! clear error instead of a confusing panic deep inside bincode.
 
 pub mod content_cache;
+mod v3;
 
 use crate::error::{NexusError, Result};
 use crate::index::{Index, INDEX_FORMAT_VERSION};
@@ -112,7 +113,7 @@ pub fn load(path: &Path) -> Result<Index> {
     file.read_exact(&mut version_bytes)
         .map_err(|e| NexusError::io(path, e))?;
     let version = u32::from_le_bytes(version_bytes);
-    if version != INDEX_FORMAT_VERSION {
+    if version != INDEX_FORMAT_VERSION && version != 3 {
         return Err(NexusError::CorruptIndex(format!(
             "index format version {} is not supported (expected {})",
             version, INDEX_FORMAT_VERSION
@@ -156,7 +157,20 @@ pub fn load(path: &Path) -> Result<Index> {
         )));
     }
 
+    if version == 3 {
+        info!("upgrading index from format v3; the next save writes v{INDEX_FORMAT_VERSION}");
+        return v3::decode(&payload).map_err(NexusError::Deserialize);
+    }
     bincode::deserialize(&payload).map_err(NexusError::Deserialize)
+}
+
+/// Decodes a bare payload with no file header, as the browser build keeps in
+/// IndexedDB. There is no version number there, so the current format is
+/// tried first and v3 second.
+pub fn decode_payload(payload: &[u8]) -> Result<Index> {
+    bincode::deserialize(payload)
+        .or_else(|error| v3::decode(payload).map_err(|_| error))
+        .map_err(NexusError::Deserialize)
 }
 
 /// Returns `true` if an index file already exists at `path`.
@@ -202,6 +216,47 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.document_count(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn upgrades_a_v3_file_without_losing_anything() {
+        let payload = v3::sample_payload();
+        let mut file = MAGIC.to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend(crc32fast::hash(&payload).to_le_bytes());
+        file.extend((payload.len() as u64).to_le_bytes());
+        file.extend(&payload);
+        let dir = unique_test_dir("v3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.nxi");
+        std::fs::write(&path, file).unwrap();
+
+        let check = |index: &Index| {
+            let found = |query: &str| -> Vec<u32> {
+                let query = crate::query::parse(query).unwrap();
+                let config = crate::config::RankingConfig::default();
+                let mode = crate::search::SearchMode::Local;
+                let outcome = crate::search::search(index, &query, &config, 0, 10, None, mode, None);
+                let mut ids: Vec<u32> = outcome.results.iter().map(|r| r.doc_id).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(index.document_count(), 2);
+            assert_eq!(found("rust"), vec![0, 4]);
+            assert_eq!(found("\"rust engine\""), vec![4]);
+            assert_eq!(found("@person:sarah"), vec![0, 4]);
+            assert_eq!(index.inverted.average_document_length(), 2.0);
+            assert_eq!(index.duplicates.find_duplicate("rust parser"), Some(0));
+            assert_eq!(index.graph.related_to("Sarah Chen", 5), vec![("John Smith".to_string(), 2)]);
+            assert_eq!(index.store.id_bound(), 9);
+        };
+        let upgraded = load(&path).unwrap();
+        check(&upgraded);
+        save(&upgraded, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[4], INDEX_FORMAT_VERSION as u8);
+        check(&load(&path).unwrap());
+        check(&decode_payload(&payload).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -106,7 +106,9 @@ impl RobotsTxt {
                 "crawl-delay" => {
                     group_started = true;
                     if let Some(g) = current.as_mut() {
-                        g.crawl_delay = value.parse::<f32>().ok();
+                        // Some sites write "10 seconds".
+                        let seconds = value.split_whitespace().next().unwrap_or_default();
+                        g.crawl_delay = seconds.parse::<f32>().ok();
                         if g.crawl_delay.is_none() {
                             warn!("failed to parse Crawl-delay value: '{}'", value);
                         }
@@ -207,6 +209,12 @@ User-agent: NexusBot
 Disallow: /no-bots-allowed/
 Sitemap: https://example.com/sitemap.xml
 ";
+
+    #[test]
+    fn crawl_delay_may_name_its_unit() {
+        let robots = RobotsTxt::parse("User-agent: *\nCrawl-delay: 10 seconds\n");
+        assert_eq!(robots.crawl_delay("AnyBot"), Some(10.0));
+    }
 
     #[test]
     fn wildcard_group_disallows_private() {

@@ -267,9 +267,7 @@ pub fn build_from_index(
     let mut encrypted = EncryptedIndex::new();
     for (term, term_id) in index.vocabulary.iter() {
         let Some(posting_list) = index.inverted.postings_for(term_id) else { continue };
-        let doc_ids: Vec<crate::document::DocId> =
-            posting_list.postings.iter().map(|p| p.doc_id).collect();
-        encrypted.set_postings(key, term, &doc_ids)?;
+        encrypted.set_postings(key, term, posting_list.doc_ids())?;
     }
     Ok(encrypted)
 }

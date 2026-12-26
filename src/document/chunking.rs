@@ -60,39 +60,35 @@ impl Default for ChunkConfig {
 /// text, so callers can always treat a document uniformly as "one or
 /// more chunks" rather than special-casing short documents.
 pub fn chunk_text(text: &str, config: ChunkConfig) -> Vec<Chunk> {
-    // Collect (word, byte_start, byte_end) so chunk boundaries can be
-    // reported as byte offsets into the original text (needed for
-    // snippet highlighting to point at the right place), while chunking
-    // logic itself works in word counts.
+    chunk_spans(text, config)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, end))| Chunk {
+            index: index as u32,
+            start_offset: start as u32,
+            end_offset: end as u32,
+            text: text[start..end].to_string(),
+        })
+        .collect()
+}
+
+/// The `(start, end)` byte range of each chunk [`chunk_text`] would return.
+/// Ranges are offsets into the original text (needed for snippet
+/// highlighting), while chunk sizes are counted in words.
+pub fn chunk_spans(text: &str, config: ChunkConfig) -> Vec<(usize, usize)> {
     let words: Vec<(usize, usize)> = text.split_word_bound_indices_like();
-
-    if words.is_empty() {
-        return Vec::new();
-    }
-
     let step = config.max_words.saturating_sub(config.overlap_words).max(1);
-    let mut chunks = Vec::new();
-    let mut start_word = 0usize;
-    let mut index = 0u32;
-
-    while start_word < words.len() {
-        let end_word = (start_word + config.max_words).min(words.len());
-        let start_byte = words[start_word].0;
-        let end_byte = words[end_word - 1].1;
-        chunks.push(Chunk {
-            index,
-            start_offset: start_byte as u32,
-            end_offset: end_byte as u32,
-            text: text[start_byte..end_byte].to_string(),
-        });
-        index += 1;
-        if end_word >= words.len() {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    while start < words.len() {
+        let end = (start + config.max_words).min(words.len());
+        spans.push((words[start].0, words[end - 1].1));
+        if end >= words.len() {
             break;
         }
-        start_word += step;
+        start += step;
     }
-
-    chunks
+    spans
 }
 
 /// Minimal helper trait so `chunk_text` can iterate `(word_start_byte,

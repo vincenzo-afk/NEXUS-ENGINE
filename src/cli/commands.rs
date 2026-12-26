@@ -9,9 +9,10 @@ use crate::autocomplete::{Autocomplete, SearchHistory};
 use crate::cli::Commands;
 use crate::clicks::ClickLog;
 use crate::config::{Config, WebCrawlConfig};
-use crate::document::Document;
+use crate::document::{to_unix_seconds, DocId, Document};
 use crate::error::{NexusError, Result};
-use crate::fs::{crawl_folder, CrawlOptions};
+use crate::fs::{crawl_folder, CrawlOptions, CrawledFile};
+use crate::index::prepare::PreparedDocument;
 use crate::index::Index;
 use crate::network;
 use crate::query;
@@ -23,11 +24,11 @@ use crate::storage::content_cache::ContentCache;
 use crate::web::{WebCrawlOptions, WebCrawler};
 use log::{debug, info, warn};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Loads the index from disk, or returns a fresh empty index if none has
 /// been saved yet.
@@ -117,7 +118,9 @@ pub fn run(command: Commands, config_path: &Path) -> Result<()> {
         Commands::SearchEncrypted { index_path, passphrase, terms } => {
             cmd_search_encrypted(&index_path, &passphrase, &terms)
         }
-        Commands::Serve { bind } => cmd_serve(&config, &bind),
+        Commands::Serve { bind, public, client_ip_header } => {
+            cmd_serve(&config, &bind, crate::api::ServeOptions { public, client_ip_header })
+        }
         Commands::Ask { query, mode, rerank } => cmd_ask(&config, &query, &mode, rerank),
         Commands::ServeWs { bind } => cmd_serve_ws(&config, &bind),
         Commands::Tor {
@@ -134,6 +137,103 @@ pub fn run(command: Commands, config_path: &Path) -> Result<()> {
     }
 }
 
+/// How many files are read and analyzed at a time. Large enough to keep every
+/// core busy, small enough that a big corpus is never in memory all at once.
+const INDEX_BATCH: usize = 256;
+
+/// Reads and analyzes `files` in parallel and adds them to `index`. Returns
+/// how many could be read.
+fn index_files(index: &mut Index, files: &[CrawledFile]) -> usize {
+    let mut indexed = 0;
+    for batch in files.chunks(INDEX_BATCH) {
+        let prepared: Vec<PreparedDocument> = batch
+            .par_iter()
+            .filter_map(|file| Document::from_crawled_file(file).ok())
+            .map(PreparedDocument::new)
+            .collect();
+        indexed += prepared.len();
+        for document in prepared {
+            index.commit(document);
+        }
+    }
+    indexed
+}
+
+/// The one absolute form of `path` that Nexus stores, so the same file is
+/// never indexed under two names. Unlike `canonicalize`, this avoids Windows'
+/// `\\?\C:\...` form, which many programs cannot open.
+fn absolute_path(path: &Path) -> PathBuf {
+    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    match absolute.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => absolute,
+    }
+}
+
+/// What [`sync_folder`] did.
+#[derive(Debug, Default, PartialEq)]
+struct SyncReport {
+    indexed: usize,
+    unchanged: usize,
+    removed: usize,
+}
+
+/// Brings `index` up to date with `folder`: indexes new and changed files,
+/// and drops documents whose file no longer exists. `saved_at` is when the
+/// index was last written.
+fn sync_folder(
+    index: &mut Index,
+    folder: &Path,
+    options: &CrawlOptions,
+    saved_at: Option<SystemTime>,
+) -> SyncReport {
+    let root = absolute_path(folder);
+    let mut report = SyncReport::default();
+
+    // Drop deleted files, and documents that an earlier version stored under
+    // another spelling of this folder (relative, or `\\?\` on Windows).
+    let mut aliases = vec![folder.to_path_buf()];
+    aliases.extend(folder.canonicalize());
+    aliases.retain(|alias| *alias != root);
+    let stale: Vec<DocId> = index
+        .store
+        .iter()
+        .filter(|(id, meta)| {
+            index.web.get(*id).is_none()
+                && (aliases.iter().any(|alias| meta.path.starts_with(alias))
+                    || (meta.path.starts_with(&root) && !meta.path.exists()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    for doc_id in stale {
+        report.removed += usize::from(index.remove_document(doc_id));
+    }
+
+    let mut files = crawl_folder(&root, options);
+    let found = files.len();
+    files.retain(|file| !is_up_to_date(index, file, saved_at));
+    report.unchanged = found - files.len();
+    report.indexed = index_files(index, &files);
+    report
+}
+
+/// `true` if `file` is already indexed in its current state. Modification
+/// times are stored in whole seconds, so a file touched just before the index
+/// was saved may have changed again since and is indexed again to be safe.
+fn is_up_to_date(index: &Index, file: &CrawledFile, saved_at: Option<SystemTime>) -> bool {
+    let Some(saved_at) = saved_at else { return false };
+    let settled = file.modified + Duration::from_secs(2) < saved_at;
+    settled
+        && index
+            .store
+            .id_for_path(&file.path)
+            .and_then(|id| index.store.get(id))
+            .is_some_and(|meta| {
+                meta.size_bytes == file.size_bytes
+                    && meta.modified_unix == to_unix_seconds(file.modified)
+            })
+}
+
 fn cmd_index(config: &mut Config, config_path: &Path, folders: Vec<PathBuf>) -> Result<()> {
     info!("index command: folders={:?}", folders);
     let targets: Vec<PathBuf> = if folders.is_empty() {
@@ -144,8 +244,7 @@ fn cmd_index(config: &mut Config, config_path: &Path, folders: Vec<PathBuf>) -> 
                 println!("warning: '{}' does not exist, skipping", folder.display());
                 continue;
             }
-            let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-            if config.add_folder(canonical) {
+            if config.add_folder(absolute_path(folder)) {
                 println!("added folder to configuration: {}", folder.display());
             }
         }
@@ -160,59 +259,34 @@ fn cmd_index(config: &mut Config, config_path: &Path, folders: Vec<PathBuf>) -> 
         return Ok(());
     }
 
-    let mut index = load_index(config)?;
     let started = Instant::now();
-    let mut total_indexed = 0usize;
-
+    let saved_at = std::fs::metadata(&config.index_path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let mut index = load_index(config)?;
+    let options = CrawlOptions::from_config(config);
+    let mut total = SyncReport::default();
     for folder in &targets {
         if !folder.exists() {
             warn!("folder does not exist, skipping: {}", folder.display());
             continue;
         }
-        info!("crawling folder: {}", folder.display());
-        let options = CrawlOptions::from_config(config);
-        let crawled = crawl_folder(folder, &options);
-        debug!("found {} files in {}", crawled.len(), folder.display());
-
-        // Parallel read + parse across all discovered files; indexing the
-        // resulting Documents into the shared structures happens serially
-        // afterward since the index is not internally synchronized.
-        let documents: Vec<Document> = crawled
-            .par_iter()
-            .filter_map(|f| Document::from_crawled_file(f).ok())
-            .collect();
-
-        debug!(
-            "parsed {} documents from {}",
-            documents.len(),
-            folder.display()
-        );
-
-        for doc in documents {
-            index.index_document(doc);
-            total_indexed += 1;
-        }
+        let report = sync_folder(&mut index, folder, &options, saved_at);
+        debug!("{}: {:?}", folder.display(), report);
+        total.indexed += report.indexed;
+        total.unchanged += report.unchanged;
+        total.removed += report.removed;
     }
 
-    debug!(
-        "saving index to {} ({} docs, {} terms)",
-        config.index_path.display(),
-        index.document_count(),
-        index.vocabulary.len()
-    );
-    storage::save(&index, &config.index_path)?;
-    let elapsed = started.elapsed();
-    info!(
-        "indexed {} files in {:.2}s (total documents: {}, terms: {})",
-        total_indexed,
-        elapsed.as_secs_f32(),
-        index.document_count(),
-        index.vocabulary.len()
-    );
+    if total.indexed + total.removed > 0 || saved_at.is_none() {
+        storage::save(&index, &config.index_path)?;
+    }
     println!(
-        "indexed {} files in {:.2}s ({} total documents, {} terms)",
-        total_indexed,
-        elapsed.as_secs_f32(),
+        "indexed {} files in {:.2}s ({} unchanged, {} removed; {} total documents, {} terms)",
+        total.indexed,
+        started.elapsed().as_secs_f32(),
+        total.unchanged,
+        total.removed,
         index.document_count(),
         index.vocabulary.len()
     );
@@ -234,7 +308,7 @@ fn cmd_search(
     );
     let mode = crate::search::SearchMode::from_query_param(mode_str);
 
-    let bang_table = crate::bangs::BangTable::from_builtin();
+    let bang_table = crate::bangs::BangTable::builtin();
     if let Some(bang_match) = bang_table.resolve(query_str) {
         println!("!bang matched: {} -> {}", bang_match.name, bang_match.url);
         if bang_match.remaining_query.is_empty() {
@@ -428,6 +502,21 @@ fn offer_spelling_suggestions(index: &Index, query_str: &str) {
     }
 }
 
+/// A burst of filesystem events ends once none arrive for this long...
+const WATCH_BURST_GAP: Duration = Duration::from_millis(200);
+/// ...or after this long, so constant activity cannot postpone saving.
+const WATCH_BURST_LIMIT: Duration = Duration::from_secs(5);
+
+fn apply_watch_event(index: &mut Index, config: &Config, event: &notify::Event) -> bool {
+    match crate::watcher::apply_event(index, config, event) {
+        Some(summary) => {
+            println!("{}", summary);
+            true
+        }
+        None => false,
+    }
+}
+
 fn cmd_watch(config: &Config) -> Result<()> {
     if config.indexed_folders.is_empty() {
         warn!("no folders configured to watch");
@@ -450,10 +539,17 @@ fn cmd_watch(config: &Config) -> Result<()> {
     loop {
         match rx.recv() {
             Ok(event) => {
-                debug!("filesystem event received: {:?}", event);
-                if let Some(summary) = crate::watcher::apply_event(&mut index, config, &event) {
-                    info!("watcher: {}", summary);
-                    println!("{}", summary);
+                // One save or checkout produces a burst of events. Apply them
+                // all before writing the index once.
+                let mut changed = apply_watch_event(&mut index, config, &event);
+                let deadline = Instant::now() + WATCH_BURST_LIMIT;
+                while Instant::now() < deadline {
+                    match rx.recv_timeout(WATCH_BURST_GAP) {
+                        Ok(event) => changed |= apply_watch_event(&mut index, config, &event),
+                        Err(_) => break,
+                    }
+                }
+                if changed {
                     if let Err(e) = storage::save(&index, &config.index_path) {
                         warn!("failed to persist index update: {}", e);
                         eprintln!("warning: failed to persist index update: {}", e);
@@ -487,21 +583,9 @@ fn cmd_rebuild(config: &Config) -> Result<()> {
             println!("warning: '{}' no longer exists, skipping", folder.display());
             continue;
         }
-        debug!("rebuild: crawling {}", folder.display());
         let options = CrawlOptions::from_config(config);
-        let crawled = crawl_folder(folder, &options);
-        let documents: Vec<Document> = crawled
-            .par_iter()
-            .filter_map(|f| Document::from_crawled_file(f).ok())
-            .collect();
-        debug!(
-            "rebuild: {} documents from {}",
-            documents.len(),
-            folder.display()
-        );
-        for doc in documents {
-            index.index_document(doc);
-        }
+        let files = crawl_folder(&absolute_path(folder), &options);
+        index_files(&mut index, &files);
     }
 
     debug!("rebuild: saving index to {}", config.index_path.display());
@@ -561,7 +645,7 @@ fn cmd_add_folder(config: &mut Config, config_path: &Path, folder: PathBuf) -> R
         warn!("folder does not exist: {}", folder.display());
         return Err(crate::error::NexusError::PathNotFound(folder));
     }
-    let canonical = folder.canonicalize().unwrap_or(folder);
+    let canonical = absolute_path(&folder);
     if config.add_folder(canonical.clone()) {
         info!("added folder: {}", canonical.display());
         config.save(config_path)?;
@@ -576,8 +660,13 @@ fn cmd_add_folder(config: &mut Config, config_path: &Path, folder: PathBuf) -> R
 
 fn cmd_remove_folder(config: &mut Config, config_path: &Path, folder: PathBuf) -> Result<()> {
     debug!("remove-folder command: {}", folder.display());
-    let canonical = folder.canonicalize().unwrap_or(folder.clone());
-    let removed_from_config = config.remove_folder(&canonical) || config.remove_folder(&folder);
+    // Configurations written by earlier versions may hold other spellings.
+    let mut spellings = vec![absolute_path(&folder), folder.clone()];
+    spellings.extend(folder.canonicalize());
+    let mut removed_from_config = false;
+    for spelling in &spellings {
+        removed_from_config |= config.remove_folder(spelling);
+    }
     if !removed_from_config {
         warn!("folder not indexed: {}", folder.display());
         return Err(crate::error::NexusError::FolderNotIndexed(folder));
@@ -589,7 +678,7 @@ fn cmd_remove_folder(config: &mut Config, config_path: &Path, folder: PathBuf) -
     let paths_to_remove: Vec<PathBuf> = index
         .store
         .iter()
-        .filter(|(_, meta)| meta.path.starts_with(&canonical) || meta.path.starts_with(&folder))
+        .filter(|(_, meta)| spellings.iter().any(|folder| meta.path.starts_with(folder)))
         .map(|(_, meta)| meta.path.clone())
         .collect();
     info!(
@@ -621,14 +710,7 @@ fn cmd_suggest(config: &Config, prefix: &str, limit: usize) -> Result<()> {
     debug!("suggest command: prefix='{}', limit={}", prefix, limit);
     let index = load_index(config)?;
 
-    let mut doc_frequencies: HashMap<String, u32> = HashMap::new();
-    for (term, term_id) in index.vocabulary.iter() {
-        if let Some(list) = index.inverted.postings_for(term_id) {
-            doc_frequencies.insert(term.to_string(), list.document_frequency() as u32);
-        }
-    }
-
-    let autocomplete = Autocomplete::build(&index.vocabulary, &doc_frequencies);
+    let autocomplete = Autocomplete::build(&index);
     let suggestions = autocomplete.suggest(prefix, limit);
 
     if suggestions.is_empty() {
@@ -1189,10 +1271,10 @@ fn format_unix(timestamp: i64) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn cmd_serve(config: &Config, bind: &str) -> Result<()> {
+fn cmd_serve(config: &Config, bind: &str, options: crate::api::ServeOptions) -> Result<()> {
     info!("starting HTTP server on {}", bind);
     let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
-    crate::api::serve(bind, config, rate_limiter)
+    crate::api::serve(bind, config, rate_limiter, options)
 }
 
 fn cmd_ask(config: &Config, query_str: &str, mode_str: &str, use_rerank: bool) -> Result<()> {
@@ -1694,5 +1776,68 @@ mod tests {
         assert!(validate_tor_only_seeds(&["https://example.com".to_string()]).is_err());
         assert!(validate_tor_only_seeds(&["ftp://example.onion/archive".to_string()]).is_err());
         assert!(validate_tor_only_seeds(&[]).is_err());
+    }
+
+    fn sync_fixture(label: &str) -> (PathBuf, CrawlOptions) {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-sync-{label}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in [("a.txt", "alpha rust"), ("b.txt", "beta rust")] {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        (dir, CrawlOptions::from_config(&Config::default()))
+    }
+
+    fn sync_report(indexed: usize, unchanged: usize, removed: usize) -> SyncReport {
+        SyncReport { indexed, unchanged, removed }
+    }
+
+    #[test]
+    fn sync_only_touches_files_that_changed() {
+        let (dir, options) = sync_fixture("incremental");
+        let mut index = Index::new();
+        assert_eq!(sync_folder(&mut index, &dir, &options, None), sync_report(2, 0, 0));
+
+        let later = Some(SystemTime::now() + Duration::from_secs(60));
+        assert_eq!(sync_folder(&mut index, &dir, &options, later), sync_report(0, 2, 0));
+
+        std::fs::write(dir.join("a.txt"), "gamma, a longer text").unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        assert_eq!(sync_folder(&mut index, &dir, &options, later), sync_report(1, 0, 1));
+        assert_eq!(index.document_count(), 1);
+        let frequency = |term: &str| {
+            let id = index.vocabulary.get(term).unwrap();
+            index.inverted.postings_for(id).unwrap().document_frequency()
+        };
+        assert_eq!((frequency("alpha"), frequency("beta"), frequency("gamma")), (0, 0, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_rechecks_files_modified_just_before_the_last_save() {
+        let (dir, options) = sync_fixture("racy");
+        let mut index = Index::new();
+        sync_folder(&mut index, &dir, &options, None);
+        let now = Some(SystemTime::now());
+        assert_eq!(sync_folder(&mut index, &dir, &options, now), sync_report(2, 0, 0));
+        assert_eq!(index.document_count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_merges_documents_stored_under_another_spelling_of_the_folder() {
+        let (dir, options) = sync_fixture("alias");
+        let spelled = dir.join("..").join(dir.file_name().unwrap());
+        let mut index = Index::new();
+        let files = crawl_folder(&spelled, &options);
+        assert_eq!(index_files(&mut index, &files), 2);
+
+        assert_eq!(sync_folder(&mut index, &spelled, &options, None), sync_report(2, 0, 2));
+        assert_eq!(index.document_count(), 2);
+        assert!(index.store.id_for_path(&absolute_path(&dir).join("a.txt")).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

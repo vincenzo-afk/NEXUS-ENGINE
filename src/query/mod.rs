@@ -10,15 +10,20 @@ pub use parser::parse;
 /// Collects every literal term referenced anywhere in a query AST (terms,
 /// phrase words, prefixes, wildcards, fuzzy terms), for snippet
 /// highlighting purposes. Filter-only clauses (e.g. `ext:rs`) contribute
-/// nothing, since they don't correspond to literal text in the document.
+/// nothing, since they don't correspond to literal text in the document, and
+/// neither do stop words, which are never matched against.
 pub fn collect_terms(node: &QueryNode) -> std::collections::HashSet<String> {
     use QueryNode::*;
     let mut terms = std::collections::HashSet::new();
     match node {
         Term(t) => {
-            terms.insert(t.clone());
+            if !crate::text::is_unindexable(t) {
+                terms.insert(t.clone());
+            }
         }
-        Phrase(ts) => terms.extend(ts.iter().cloned()),
+        Phrase(ts) => {
+            terms.extend(ts.iter().filter(|t| !crate::text::is_unindexable(t)).cloned())
+        }
         Prefix(p) => {
             terms.insert(p.clone());
         }

@@ -114,6 +114,10 @@ impl Parser {
                 }
                 Ok(QueryNode::Phrase(terms))
             }
+            // `std::sync` and `https://example.com` are text, not filters.
+            QueryToken::Filter { key, value } if value.starts_with(':') || value.starts_with("//") => {
+                Ok(word_to_node(&format!("{key}:{value}")))
+            }
             QueryToken::Filter { key, value } => build_filter(&key, &value),
             QueryToken::CompareFilter { key, op, value } => build_compare_filter(&key, op, &value),
             QueryToken::Fuzzy { term, distance } => Ok(QueryNode::Fuzzy {
@@ -130,6 +134,10 @@ impl Parser {
 
 /// Turns a bare word into a Term, Prefix, or Wildcard node depending on
 /// whether it contains glob characters.
+///
+/// Words are split the same way document text is, because the index only
+/// contains the pieces: `hello,` becomes `hello`, and `tokio::spawn` becomes
+/// the phrase "tokio spawn".
 fn word_to_node(word: &str) -> QueryNode {
     let normalized = text::normalize(word);
     if normalized.contains('*') || normalized.contains('?') {
@@ -139,7 +147,13 @@ fn word_to_node(word: &str) -> QueryNode {
             QueryNode::Wildcard(normalized)
         }
     } else {
-        QueryNode::Term(normalized)
+        let mut words: Vec<String> =
+            text::words(&normalized).map(|(_, word)| word.to_string()).collect();
+        match words.len() {
+            0 => QueryNode::Term(normalized),
+            1 => QueryNode::Term(words.remove(0)),
+            _ => QueryNode::Phrase(words),
+        }
     }
 }
 
@@ -480,5 +494,15 @@ mod tests {
             node,
             QueryNode::FilterDate(CompareOp::GreaterThan, _)
         ));
+    }
+
+    #[test]
+    fn code_paths_and_addresses_are_text_not_filters() {
+        assert_eq!(
+            parse("std::sync::Arc").unwrap(),
+            QueryNode::Phrase(vec!["std".into(), "sync".into(), "arc".into()])
+        );
+        assert!(parse("https://example.com/docs").is_ok());
+        assert!(parse("nonsense:value").is_err());
     }
 }

@@ -1,23 +1,21 @@
 //! The inverted index: term ID -> posting list.
 //!
 //! This is the core data structure that makes full-text search fast. Given
-//! a term, it yields every document that contains it in O(1) average time,
-//! with per-document term frequency and positions ready for ranking and
-//! phrase matching.
-
-use log::trace;
+//! a term, it yields every document that contains it, with per-document term
+//! frequency and positions ready for ranking and phrase matching.
 
 use crate::document::DocId;
+use crate::index::compact::Blob;
 use crate::index::posting::PostingList;
 use crate::index::vocabulary::TermId;
-use crate::text;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::Arc;
 
 /// Maps term IDs to their posting lists.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
 pub struct InvertedIndex {
-    postings: HashMap<TermId, PostingList>,
+    /// Indexed by [`TermId`], which the vocabulary assigns sequentially.
+    postings: Vec<PostingList>,
     /// Running total of tokens indexed across all documents, used for BM25's
     /// average-document-length normalization.
     pub total_token_count: u64,
@@ -28,25 +26,21 @@ pub struct InvertedIndex {
 impl InvertedIndex {
     /// Creates an empty inverted index.
     pub fn new() -> Self {
-        InvertedIndex {
-            postings: HashMap::new(),
-            total_token_count: 0,
-            document_count: 0,
-        }
+        InvertedIndex::default()
     }
 
-    /// Indexes a pre-tokenized, stop-word-filtered stream of `(term_id,
-    /// position)` pairs for a single document. Stop-word filtering happens
-    /// in the caller so that this type stays agnostic of language rules.
-    pub fn index_document(&mut self, doc_id: DocId, terms: &[(TermId, u32)]) {
-        for &(term_id, position) in terms {
-            self.postings
-                .entry(term_id)
-                .or_insert_with(PostingList::new)
-                .add_occurrence(doc_id, position);
+    /// Records every occurrence of `term_id` in `doc_id`.
+    pub fn add_postings(&mut self, term_id: TermId, doc_id: DocId, positions: &[u32]) {
+        let slot = term_id as usize;
+        if slot >= self.postings.len() {
+            self.postings.resize_with(slot + 1, PostingList::new);
         }
-        trace!("indexed {} postings for doc_id={}", terms.len(), doc_id);
-        self.total_token_count += terms.len() as u64;
+        self.postings[slot].insert(doc_id, positions);
+    }
+
+    /// Accounts for a document whose postings were added.
+    pub fn finish_document(&mut self, token_count: u32) {
+        self.total_token_count += u64::from(token_count);
         self.document_count += 1;
     }
 
@@ -54,19 +48,18 @@ impl InvertedIndex {
     /// Used for incremental re-indexing (delete-then-reinsert) and file
     /// deletions.
     pub fn remove_document(&mut self, doc_id: DocId, removed_token_count: u32) {
-        for list in self.postings.values_mut() {
+        for list in &mut self.postings {
             list.remove_document(doc_id);
         }
         self.total_token_count = self
             .total_token_count
-            .saturating_sub(removed_token_count as u64);
+            .saturating_sub(u64::from(removed_token_count));
         self.document_count = self.document_count.saturating_sub(1);
-        trace!("removed doc_id={} from inverted index", doc_id);
     }
 
     /// Looks up the posting list for a term ID.
     pub fn postings_for(&self, term_id: TermId) -> Option<&PostingList> {
-        self.postings.get(&term_id)
+        self.postings.get(term_id as usize)
     }
 
     /// Average document length in tokens, used by BM25. Returns 0.0 if the
@@ -79,26 +72,42 @@ impl InvertedIndex {
         }
     }
 
-    /// Total number of distinct terms currently indexed.
-    pub fn vocabulary_size(&self) -> usize {
-        self.postings.len()
-    }
-
     /// Total number of postings (term, document) pairs across the whole index.
     pub fn posting_count(&self) -> usize {
-        self.postings.values().map(|l| l.postings.len()).sum()
+        self.postings.iter().map(PostingList::document_frequency).sum()
     }
 }
 
-/// Tokenizes and normalizes `content`, filtering out stop words, and
-/// returns `(term_text, position)` pairs ready for vocabulary lookup and
-/// indexing. Shared by both document indexing and query parsing so the two
-/// stay consistent.
-pub fn analyze(content: &str) -> Vec<(String, u32)> {
-    let normalized = text::normalize(content);
-    text::tokenize(&normalized)
-        .into_iter()
-        .filter(|t| !text::is_stopword(&t.text))
-        .map(|t| (t.text, t.position))
-        .collect()
+impl Serialize for InvertedIndex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::new();
+        let ends: Vec<u64> = self
+            .postings
+            .iter()
+            .map(|list| {
+                list.pack_into(&mut bytes);
+                bytes.len() as u64
+            })
+            .collect();
+        (Blob(bytes), ends, self.total_token_count, self.document_count).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InvertedIndex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (bytes, ends, total_token_count, document_count) =
+            <(Blob, Vec<u64>, u64, u32)>::deserialize(deserializer)?;
+        let bytes = Arc::new(bytes.0);
+        let mut start = 0usize;
+        let postings = ends
+            .into_iter()
+            .map(|end| {
+                let range = start..end as usize;
+                start = range.end;
+                PostingList::from_packed(&bytes, range)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| serde::de::Error::custom("invalid posting list offsets"))?;
+        Ok(InvertedIndex { postings, total_token_count, document_count })
+    }
 }

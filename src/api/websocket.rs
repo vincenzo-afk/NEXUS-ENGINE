@@ -256,10 +256,7 @@ pub fn handle_websocket(
             took_ms,
             total,
             instant_answer: crate::answers::try_answer(&query_text).map(|a| {
-                let kind = match a {
-                    crate::answers::InstantAnswer::Calculation { .. } => "calculation",
-                    crate::answers::InstantAnswer::UnitConversion { .. } => "unit_conversion",
-                };
+                let kind = a.kind();
                 serde_json::json!({ "display": a.to_string(), "kind": kind })
             }),
         };

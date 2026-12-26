@@ -175,6 +175,12 @@ impl PersonalRankingModel {
         }
     }
 
+    /// `true` once the model has learned anything. Until then its prediction
+    /// is the same for every result, so applying it cannot change a ranking.
+    pub fn is_trained(&self) -> bool {
+        self.weights.iter().any(|&weight| weight != 0.0)
+    }
+
     pub fn examples_seen(&self) -> u64 {
         self.examples_seen
     }

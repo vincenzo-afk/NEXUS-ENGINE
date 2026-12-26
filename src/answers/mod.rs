@@ -29,6 +29,19 @@ use std::fmt;
 pub enum InstantAnswer {
     Calculation { expression: String, result: f64 },
     UnitConversion { from: String, to: String, input: f64, result: f64 },
+    /// An answer that is already a finished line of text.
+    Text { kind: &'static str, text: String },
+}
+
+impl InstantAnswer {
+    /// The machine-readable name of this kind of answer.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            InstantAnswer::Calculation { .. } => "calculation",
+            InstantAnswer::UnitConversion { .. } => "unit_conversion",
+            InstantAnswer::Text { kind, .. } => kind,
+        }
+    }
 }
 
 impl fmt::Display for InstantAnswer {
@@ -40,6 +53,7 @@ impl fmt::Display for InstantAnswer {
             InstantAnswer::UnitConversion { from, to, input, result } => {
                 write!(f, "{input} {from} = {result} {to}")
             }
+            InstantAnswer::Text { text, .. } => f.write_str(text),
         }
     }
 }
@@ -53,7 +67,115 @@ pub fn try_answer(query: &str) -> Option<InstantAnswer> {
     if let Some(conversion) = try_unit_conversion(query) {
         return Some(conversion);
     }
+    let lower = query.trim().trim_end_matches('?').to_lowercase();
+    let lower = lower.strip_prefix("what is ").unwrap_or(&lower);
     try_calculation(query)
+        .or_else(|| try_percentage(lower))
+        .or_else(|| try_number_base(lower))
+        .or_else(|| try_color(lower))
+        .or_else(|| try_days_until(lower, chrono::Utc::now().date_naive()))
+}
+
+/// `"15% of 80"`.
+fn try_percentage(query: &str) -> Option<InstantAnswer> {
+    let (percent, whole) = query.split_once("% of ")?;
+    let (percent, whole): (f64, f64) = (percent.trim().parse().ok()?, whole.trim().parse().ok()?);
+    let result = percent / 100.0 * whole;
+    result.is_finite().then(|| InstantAnswer::Text {
+        kind: "percentage",
+        text: format!("{percent}% of {whole} = {}", tidy(result)),
+    })
+}
+
+/// `"255 to hex"`, `"0xff in decimal"`, `"0b101 to octal"`.
+fn try_number_base(query: &str) -> Option<InstantAnswer> {
+    let query = query.strip_prefix("convert ").unwrap_or(query);
+    let (number, base) = query.split_once(" to ").or_else(|| query.split_once(" in "))?;
+    let number = number.trim();
+    let value = match number.get(..2) {
+        Some("0x") => u64::from_str_radix(&number[2..], 16),
+        Some("0b") => u64::from_str_radix(&number[2..], 2),
+        Some("0o") => u64::from_str_radix(&number[2..], 8),
+        _ => number.parse(),
+    }
+    .ok()?;
+    let converted = match base.trim() {
+        "hex" | "hexadecimal" => format!("0x{value:x}"),
+        "binary" => format!("0b{value:b}"),
+        "octal" => format!("0o{value:o}"),
+        "decimal" => value.to_string(),
+        _ => return None,
+    };
+    Some(InstantAnswer::Text { kind: "number_base", text: format!("{number} = {converted}") })
+}
+
+/// `"#ff8800"`, shown as RGB and HSL.
+fn try_color(query: &str) -> Option<InstantAnswer> {
+    let digits = query.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    let (r, g, b) = (value >> 16, value >> 8 & 0xff, value & 0xff);
+    let [rf, gf, bf] = [r, g, b].map(|channel| f64::from(channel) / 255.0);
+    let (max, min) = (rf.max(gf).max(bf), rf.min(gf).min(bf));
+    let (range, lightness) = (max - min, (max + min) / 2.0);
+    let hue = if range == 0.0 {
+        0.0
+    } else if max == rf {
+        60.0 * ((gf - bf) / range).rem_euclid(6.0)
+    } else if max == gf {
+        60.0 * ((bf - rf) / range + 2.0)
+    } else {
+        60.0 * ((rf - gf) / range + 4.0)
+    };
+    let saturation = if range == 0.0 { 0.0 } else { range / (1.0 - (2.0 * lightness - 1.0).abs()) };
+    Some(InstantAnswer::Text {
+        kind: "color",
+        text: format!(
+            "#{digits} = rgb({r}, {g}, {b}) = hsl({hue:.0}, {:.0}%, {:.0}%)",
+            saturation * 100.0,
+            lightness * 100.0
+        ),
+    })
+}
+
+/// `"days until 2027-03-01"`, `"days until 1 march"`, `"days until christmas"`.
+fn try_days_until(query: &str, today: chrono::NaiveDate) -> Option<InstantAnswer> {
+    use chrono::{Datelike, NaiveDate};
+    let query = query.strip_prefix("how many ").unwrap_or(query);
+    let target = query.strip_prefix("days until ").or_else(|| query.strip_prefix("days till "))?.trim();
+    let date = NaiveDate::parse_from_str(target, "%Y-%m-%d").ok().or_else(|| {
+        let day_and_month = match target {
+            "christmas" => "25 december",
+            "new year" | "new years" | "new year's day" => "1 january",
+            "halloween" => "31 october",
+            other => other,
+        };
+        // Without a year, the next time that day comes round.
+        let on_year = |year: i32| {
+            let text = format!("{day_and_month} {year}");
+            NaiveDate::parse_from_str(&text, "%d %B %Y")
+                .or_else(|_| NaiveDate::parse_from_str(&text, "%B %d %Y"))
+                .ok()
+        };
+        (today.year()..=today.year() + 8).filter_map(on_year).find(|date| *date >= today)
+    })?;
+    let days = (date - today).num_days();
+    let when = date.format("%A, %-d %B %Y");
+    let text = match days {
+        0 => format!("{when} is today"),
+        1 => format!("1 day until {when}"),
+        -1 => format!("{when} was yesterday"),
+        2.. => format!("{days} days until {when}"),
+        _ => format!("{when} was {} days ago", -days),
+    };
+    Some(InstantAnswer::Text { kind: "days_until", text })
+}
+
+/// Drops the noise binary fractions leave behind (0.1 + 0.2).
+fn tidy(value: f64) -> f64 {
+    format!("{value:.12e}").parse().unwrap_or(value)
 }
 
 fn try_calculation(query: &str) -> Option<InstantAnswer> {
@@ -69,7 +191,7 @@ fn try_calculation(query: &str) -> Option<InstantAnswer> {
     if !looks_like_math {
         return None;
     }
-    let result = evaluate_expression(trimmed)?;
+    let result = tidy(evaluate_expression(trimmed)?);
     Some(InstantAnswer::Calculation {
         expression: trimmed.to_string(),
         result,
@@ -382,6 +504,32 @@ mod tests {
                 result: 84.0
             }
         );
+    }
+
+    #[test]
+    fn answers_percentages_number_bases_and_colours() {
+        let text = |query| try_answer(query).map(|answer| answer.to_string());
+        assert_eq!(text("0.1 + 0.2").unwrap(), "0.1 + 0.2 = 0.3");
+        assert_eq!(text("What is 15% of 80?").unwrap(), "15% of 80 = 12");
+        assert_eq!(text("255 to hex").unwrap(), "255 = 0xff");
+        assert_eq!(text("0xFF in decimal").unwrap(), "0xff = 255");
+        assert_eq!(text("#ff8800").unwrap(), "#ff8800 = rgb(255, 136, 0) = hsl(32, 100%, 50%)");
+        assert_eq!(text("#808080").unwrap(), "#808080 = rgb(128, 128, 128) = hsl(0, 0%, 50%)");
+        for ordinary in ["5 to 9", "é in hex", "#rust", "days until", "10% of people", "guide to binary"] {
+            assert_eq!(text(ordinary), None, "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn counts_days_to_the_next_time_a_date_comes_round() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let text = |query| try_days_until(query, today).map(|answer| answer.to_string());
+        assert_eq!(text("days until 2026-12-31").unwrap(), "5 days until Thursday, 31 December 2026");
+        assert_eq!(text("days until christmas").unwrap(), "364 days until Saturday, 25 December 2027");
+        assert_eq!(text("days until march 1").unwrap(), "65 days until Monday, 1 March 2027");
+        assert_eq!(text("days until 29 february").unwrap(), "430 days until Tuesday, 29 February 2028");
+        assert_eq!(text("days until 2026-12-26").unwrap(), "Saturday, 26 December 2026 is today");
+        assert_eq!(text("days until payday"), None);
     }
 
     #[test]

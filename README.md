@@ -131,6 +131,28 @@ The crawler’s defaults include `robots.txt` handling, a per-domain request del
 nexus search "release notes" --mode both --limit 10
 ```
 
+### Keep the index up to date
+
+`nexus index` only reads files that are new or changed since the last run, and drops files that no longer exist. `nexus watch` does the same continuously.
+
+### What the web interface searches
+
+The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first. When nothing matches, the page links to the same search on other engines.
+
+Results come with spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
+
+### Desktop, Android and other devices
+
+The web interface is compiled into the `nexus` binary, so that one file is all you need to copy to a machine.
+
+| Device | How to use it |
+| --- | --- |
+| Windows, macOS, Linux | Run `nexus serve`, open <http://127.0.0.1:8080>, and choose *Install* in the browser menu for an app window. |
+| Android, on the device | In [Termux](https://termux.dev): `pkg install rust`, `termux-setup-storage`, then `cargo build --release` in a checkout. Add `~/storage/shared/Documents` with `nexus add-folder`, run `nexus index` and `nexus serve`, and open <http://127.0.0.1:8080> in Chrome. *Install app* puts it on the home screen and in the Share menu. |
+| Phone or tablet, using a computer's index | Put Nexus behind an HTTPS reverse proxy or a private network such as a VPN, and open that address. Browsers only install web apps from HTTPS or `localhost`. |
+
+Files are opened with their desktop application only for the person using the computer Nexus runs on. Other devices see the file in the browser.
+
 ### Build the browser library
 
 ```bash
@@ -151,11 +173,14 @@ nexus serve --bind 127.0.0.1:8080
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Reports index and service health. |
-| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. |
-| `GET` | `/suggest` | Returns completions for a partial query. |
+| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites. |
+| `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
+| `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
 | `GET` | `/opensearch.xml` | Serves an OpenSearch description document. |
-| `GET` | `/view/...` and `/open` | Serves or opens an already-indexed local result; keep these routes on trusted deployments only. |
+| `GET` | `/view/...` | Serves an already-indexed local file, sandboxed so it cannot run scripts. Keep it on trusted deployments only. |
+| `GET` | `/view?url=...` | Returns the stored text of a crawled page. |
+| `GET` | `/open` | Opens an already-indexed local file on the server's own desktop. Refused for other devices and other websites. |
 
 ```bash
 curl --get 'http://127.0.0.1:8080/search' \
@@ -182,7 +207,8 @@ NEXUS-ENGINE/
 │   ├── search/             # Retrieval and snippets
 │   ├── web/ and webdoc/    # Crawler, robots, sitemaps, and PageRank metadata
 │   └── ...                 # Indexing, ranking, extraction, privacy, and support modules
-├── frontend/               # Static repository frontend assets
+├── frontend/               # Web interface, compiled into the binary
+├── scripts/                # Benchmarks and corpus tools
 ├── Cargo.toml              # Package metadata, features, and dependencies
 ├── PRIVACY.md              # Privacy policy
 └── .github/                # CI, Dependabot, and contribution templates
@@ -223,14 +249,16 @@ The GitHub Actions workflow runs these native and WASM checks for pushes and pul
 
 ## Deployment
 
-For a self-hosted API, build the release binary, keep the `frontend/` directory available beside the working directory or discoverable from the executable path, and bind the service to a private interface behind a reverse proxy.
+For a self-hosted API, build the release binary and bind the service to a private interface behind a reverse proxy.
 
 ```bash
 cargo build --release
 ./target/release/nexus serve --bind 127.0.0.1:8080
 ```
 
-For a hosted public interface, deploy a separate gateway that handles TLS, request limits, authentication where appropriate, observability, and process supervision. The native `nexus serve` process is suitable as the search engine behind that gateway, not as a standalone internet-facing boundary. [3] [5]
+Set `NEXUS_FRONTEND_DIR=./frontend` to serve the web interface from disk while editing it.
+
+For a public site, run `nexus serve --public` behind a gateway that handles TLS and process supervision: only crawled web pages are then searchable, never local files. The repository deploys itself to Vercel this way; see [docs/hosting.md](docs/hosting.md). [3] [5]
 
 ## Contributing
 

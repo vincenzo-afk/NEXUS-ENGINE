@@ -27,3 +27,43 @@ jobs:
         run: cargo build --lib --release --target wasm32-unknown-unknown --features wasm
       - name: Verify WASM artifact
         run: test -s target/wasm32-unknown-unknown/release/nexus.wasm
+
+  platforms:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run native tests
+        run: cargo test --all-targets
+
+  android:
+    name: Android (arm64) binary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build
+        run: |
+          tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tools/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$tools/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --release --bin nexus --target aarch64-linux-android
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-android-arm64
+          path: target/aarch64-linux-android/release/nexus

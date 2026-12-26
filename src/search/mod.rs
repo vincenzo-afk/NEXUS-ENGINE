@@ -2,6 +2,7 @@
 //! displaying results.
 
 pub mod engine;
+mod matching;
 pub mod snippet;
 
 #[allow(unused_imports)]
