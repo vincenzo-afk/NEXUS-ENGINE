@@ -1,0 +1,11 @@
+{"url": "https://www.google.com/", "title": "Google", "text": "Search the web, images, videos and more. Official website of Google.", "aliases": ["Google Search", "google.com"], "weight": 0.00021}
+{"url": "https://mail.google.com/", "title": "Gmail", "text": "Google's email service. Official website of Gmail.", "aliases": ["Google Mail", "gmail.com", "gmail login"], "weight": 2.5e-05}
+{"url": "https://maps.google.com/", "title": "Google Maps", "text": "Maps, directions and local businesses. Official website of Google Maps.", "aliases": ["gmaps"], "weight": 2.5e-05}
+{"url": "https://translate.google.com/", "title": "Google Translate", "text": "Translate text, documents and websites. Official website of Google Translate.", "aliases": ["translate"], "weight": 2.5e-05}
+{"url": "https://drive.google.com/", "title": "Google Drive", "text": "Google's online file storage. Official website of Google Drive.", "aliases": ["gdrive"], "weight": 2.5e-05}
+{"url": "https://docs.google.com/", "title": "Google Docs", "text": "Write and edit documents online with others. Official website of Google Docs.", "aliases": [], "weight": 2.5e-05}
+{"url": "https://gemini.google.com/", "title": "Gemini", "text": "Google's AI assistant. Official website of Gemini.", "aliases": ["Google Gemini", "Bard"], "weight": 5e-05}
+{"url": "https://meet.google.com/", "title": "Google Meet", "text": "Google's video calls. Official website of Google Meet.", "aliases": ["gmeet"], "weight": 2e-05}
+{"url": "https://web.whatsapp.com/", "title": "WhatsApp Web", "text": "WhatsApp in the browser. Official website of WhatsApp Web.", "aliases": [], "weight": 2e-05}
+{"url": "https://outlook.live.com/", "title": "Outlook", "text": "Microsoft's email and calendar. Official website of Outlook.", "aliases": ["Hotmail", "outlook login"], "weight": 2.5e-05}
+{"url": "https://x.com/", "title": "X", "text": "Social network, formerly called Twitter. Official website of X.", "aliases": ["Twitter", "x.com"], "weight": 0.0001}

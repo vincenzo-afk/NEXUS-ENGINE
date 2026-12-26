@@ -5,13 +5,8 @@
 //! conditional (`If-None-Match` / `If-Modified-Since`) re-fetches for
 //! incremental updates.
 //!
-//! HTTP/2 note: reqwest 0.11's HTTP/2 support (via the `h2` crate) is a
-//! hard, non-feature-gated dependency whenever a TLS backend is enabled —
-//! there is no separate `http2` Cargo feature to turn on in this reqwest
-//! version. It's negotiated automatically via ALPN whenever the server
-//! supports it. [`FetchResponse::http_version`] reports which protocol
-//! version was actually used per-request, so this is verifiable rather
-//! than asserted.
+//! HTTP/2 is used whenever the server supports it;
+//! [`FetchResponse::http_version`] reports what a request actually used.
 
 use crate::error::{NexusError, Result};
 use log::{debug, warn};
@@ -81,6 +76,8 @@ pub struct FetchResponse {
     pub etag: Option<String>,
     /// `Last-Modified` response header, if present.
     pub last_modified: Option<String>,
+    /// How many seconds the site asked to be left alone, from `Retry-After`.
+    pub retry_after: Option<u64>,
     /// The negotiated HTTP protocol version (`"HTTP/1.1"`, `"HTTP/2.0"`, ...).
     pub http_version: String,
     /// Response body decoded as UTF-8 (lossily, for mis-declared charsets).
@@ -172,7 +169,7 @@ impl HttpClient {
                 .client
                 .get(url)
                 .send()
-                .map_err(|e| NexusError::http(url, e.to_string()))?;
+                .map_err(|e| NexusError::http(url, with_causes(&e)))?;
             let fetched = self.to_fetch_response(url, resp)?;
             status_of(fetched.status);
             debug!(
@@ -196,7 +193,7 @@ impl HttpClient {
                 .client
                 .head(url)
                 .send()
-                .map_err(|e| NexusError::http(url, e.to_string()))?;
+                .map_err(|e| NexusError::http(url, with_causes(&e)))?;
             let head = HeadResponse {
                 status: resp.status().as_u16(),
                 etag: header_str(&resp, reqwest::header::ETAG),
@@ -234,7 +231,7 @@ impl HttpClient {
             }
             let resp = req
                 .send()
-                .map_err(|e| NexusError::http(url, e.to_string()))?;
+                .map_err(|e| NexusError::http(url, with_causes(&e)))?;
             if resp.status().as_u16() == 304 {
                 status_of(304);
                 debug!("GET {} -> 304 Not Modified", url);
@@ -245,6 +242,7 @@ impl HttpClient {
                     content_type: None,
                     etag: etag.map(|s| s.to_string()),
                     last_modified: last_modified.map(|s| s.to_string()),
+                    retry_after: None,
                     http_version: format!("{:?}", resp.version()),
                     body: String::new(),
                     bytes: Vec::new(),
@@ -278,6 +276,7 @@ impl HttpClient {
             .map(|s| s.to_lowercase());
         let etag = header_str(&resp, reqwest::header::ETAG);
         let last_modified = header_str(&resp, reqwest::header::LAST_MODIFIED);
+        let retry_after = header_str(&resp, reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse().ok());
         if let Some(max_bytes) = self.config.max_response_size_bytes {
             if resp.content_length().is_some_and(|length| length > max_bytes) {
                 return Err(NexusError::http(
@@ -314,6 +313,7 @@ impl HttpClient {
             content_type,
             etag,
             last_modified,
+            retry_after,
             http_version,
             body,
             bytes,
@@ -379,6 +379,19 @@ fn redirect_target_allowed(host: &str, allowed_domains: &[String]) -> bool {
         let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
         !allowed.is_empty() && (host == allowed || host.ends_with(&format!(".{allowed}")))
     })
+}
+
+/// The error and what led to it: on its own, reqwest only says that sending a
+/// request failed.
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message.push_str(": ");
+        message.push_str(&error.to_string());
+        cause = error.source();
+    }
+    message
 }
 
 #[cfg(test)]

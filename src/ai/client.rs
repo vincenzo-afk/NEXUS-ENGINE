@@ -90,7 +90,7 @@ impl LlmClient {
             .bearer_auth(&self.api_key)
             .json(&request)
             .send()
-            .map_err(|e| NexusError::http(&url, format!("AI request failed: {e}")))?;
+            .map_err(|e| NexusError::http(&url, format!("AI request failed: {}", crate::web::http::with_causes(&e))))?;
 
         let status = response.status();
         if !status.is_success() {

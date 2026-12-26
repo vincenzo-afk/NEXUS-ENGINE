@@ -104,7 +104,13 @@ pub struct Autocomplete {
     /// Terms with their document frequency, sorted by term. All completions
     /// of a prefix are therefore one contiguous range.
     terms: Vec<(Box<str>, u32)>,
+    /// Page titles in lowercase with how sought after the page is, sorted by
+    /// title. Whole subjects are better suggestions than single words.
+    titles: Vec<(Box<str>, f32)>,
 }
+
+/// Longer titles are headlines, which nobody types.
+const LONGEST_TITLE: usize = 40;
 
 impl Autocomplete {
     /// Builds suggestions from every term that still occurs in a document.
@@ -118,18 +124,40 @@ impl Autocomplete {
     /// accepts, so that suggestions for one source never reveal words that
     /// occur only in another.
     pub fn build_from(index: &Index, include: impl Fn(DocId) -> bool) -> Self {
+        // Reading the documents of every word of a large index is slow. If
+        // hardly any are left out, a word in more documents than that is
+        // certainly in one that stays, and how many it is in barely changes.
+        let left_out = index.store.iter().filter(|(id, _)| !include(*id)).count();
+        let hardly_any = left_out * 1000 <= index.store.len();
         let terms = index
             .vocabulary
             .sorted()
             .iter()
             .filter_map(|&id| {
                 let postings = index.inverted.postings_for(id)?;
-                let frequency = postings.doc_ids().iter().filter(|&&doc| include(doc)).count() as u32;
+                let frequency = if hardly_any && postings.document_frequency() > left_out {
+                    postings.document_frequency()
+                } else {
+                    postings.doc_ids().iter().filter(|&&doc| include(doc)).count()
+                } as u32;
                 let term = index.vocabulary.term_for_id(id)?;
                 (frequency > 0).then(|| (term.into(), frequency))
             })
             .collect();
-        Autocomplete { terms }
+        let mut titles: Vec<(Box<str>, f32)> = index
+            .web
+            .iter()
+            .filter(|(id, _)| include(*id))
+            .filter_map(|(_, page)| {
+                let ends = [" - ", " | ", " (", " — "];
+                let end = ends.iter().filter_map(|end| page.title.find(end)).min().unwrap_or(page.title.len());
+                let title = crate::text::normalize(page.title[..end].trim());
+                (!title.is_empty() && title.len() <= LONGEST_TITLE).then(|| (title.into(), page.pagerank))
+            })
+            .collect();
+        titles.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        titles.dedup_by(|next, kept| next.0 == kept.0);
+        Autocomplete { terms, titles }
     }
 
     /// Returns up to `limit` vocabulary terms starting with `prefix`, most
@@ -147,7 +175,34 @@ impl Autocomplete {
             matches.truncate(limit);
         }
         matches.sort_unstable_by(order);
-        matches.into_iter().map(|(term, _)| term.to_string()).collect()
+        let mut suggestions = self.titles_starting_with(&prefix, limit);
+        for (term, _) in matches {
+            if suggestions.len() >= limit {
+                break;
+            }
+            if !suggestions.iter().any(|title| **title == **term) {
+                suggestions.push(term.to_string());
+            }
+        }
+        suggestions
+    }
+
+    fn titles_starting_with(&self, prefix: &str, limit: usize) -> Vec<String> {
+        // One letter says too little to rank thousands of titles for.
+        if prefix.chars().count() < 2 {
+            return Vec::new();
+        }
+        let from = self.titles.partition_point(|(title, _)| **title < *prefix);
+        let count = self.titles[from..].partition_point(|(title, _)| title.starts_with(prefix));
+        let mut matches: Vec<&(Box<str>, f32)> = self.titles[from..from + count].iter().collect();
+        matches.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        matches.into_iter().take(limit).map(|(title, _)| title.to_string()).collect()
+    }
+
+    /// Subjects that start with the whole query and go on: "solar" leads to
+    /// "solar eclipse".
+    pub fn continuations(&self, query: &str, limit: usize) -> Vec<String> {
+        self.titles_starting_with(&format!("{} ", crate::text::normalize(query.trim())), limit)
     }
 
     /// The query with every unknown word replaced by the closest known one,
@@ -174,7 +229,20 @@ impl Autocomplete {
             return None;
         }
         let word = crate::text::normalize(word);
-        if self.terms.binary_search_by(|(term, _)| (**term).cmp(word.as_str())).is_ok() {
+        let frequency_of = |word: &str| {
+            self.terms.binary_search_by(|(term, _)| (**term).cmp(word)).map_or(0, |at| self.terms[at].1)
+        };
+        // In a large index, a word on a page or two is most likely a typo
+        // itself, unless some page is called that.
+        let too_rare = (self.titles.len() / 20_000) as u32;
+        let is_title = || self.titles.binary_search_by(|(title, _)| (**title).cmp(&word)).is_ok();
+        let own_frequency = frequency_of(&word);
+        let is_typo = own_frequency <= too_rare && !is_title();
+        // A real word can be rare too, so only much more common ones count.
+        const MUCH_MORE: u32 = 500;
+        let least = if own_frequency > 0 { own_frequency * MUCH_MORE } else { too_rare + 1 };
+        // Searching for "vaccines" finds "vaccine", so it needs no correction.
+        if !is_typo || crate::text::other_forms(&word).iter().any(|form| frequency_of(form) > too_rare) {
             return None;
         }
         // Two changes in a short word make a different word, not a typo.
@@ -182,13 +250,17 @@ impl Autocomplete {
         let first = word.chars().next();
         self.terms
             .iter()
+            .filter(|(_, frequency)| *frequency >= least)
             .filter(|(term, _)| term.chars().all(char::is_alphabetic))
             .filter_map(|(term, frequency)| {
-                // People rarely get the first letter wrong.
-                let other_start = term.chars().next() != first;
-                Some(((matcher.distance(term)?, other_start, std::cmp::Reverse(*frequency)), &**term))
+                // A word ten times as common is worth one more change:
+                // "langauge" means "language", not the French "langage".
+                // People also rarely get the first letter wrong.
+                let mut changes = matcher.distance(term)? as i32;
+                changes += i32::from(term.chars().next() != first);
+                Some((10f64.powi(changes) / (*frequency).max(1) as f64, &**term))
             })
-            .min()
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
             .map(|(_, term)| term)
     }
 }
@@ -200,15 +272,19 @@ mod tests {
     #[test]
     fn corrects_only_unknown_plain_words() {
         let words = Autocomplete {
-            terms: [("language", 9), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
+            terms: [("langage", 1), ("language", 90), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
                 .map(|(term, frequency)| (term.into(), frequency))
                 .into(),
+            titles: [("you tube", 1.0), ("youth", 0.5), ("youtube", 9.0)].map(|(t, w)| (t.into(), w)).into(),
         };
         assert_eq!(words.correct("Rust programing langauge").unwrap(), "Rust programming language");
         assert_eq!(words.correct("rusk").unwrap(), "rust");
         assert_eq!(words.correct("rust language"), None);
         assert_eq!(words.correct("\"langauge\" site:langauge.org -langauge"), None);
         assert_eq!(words.correct("zebra"), None);
+        assert_eq!(words.suggest("you", 2), ["youtube", "you tube"]);
+        assert_eq!(words.suggest("lang", 2), ["language", "languages"]);
+        assert_eq!(words.continuations("You ", 5), ["you tube"]);
     }
 
     #[test]

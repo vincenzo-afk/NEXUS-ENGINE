@@ -32,7 +32,7 @@ bm25_b = 0.75
 filename_boost = 2.0
 exact_match_boost = 1.5
 recency_boost = 1.100000023841858
-pagerank_weight = 0.5
+pagerank_weight = 1.0
 title_match_boost = 1.600000023841858
 url_match_boost = 1.2000000476837158
 click_weight = 0.15000000596046448
@@ -47,7 +47,7 @@ trusted_domains = [
 spam_domains = []
 local_boost = 1.2000000476837158
 hybrid_dedup_min_similarity = 0.800000011920929
-vector_weight = 0.4000000059604645
+vector_weight = 0.0
 spam_score_weight = 0.6000000238418579
 safety_block_threshold = 0.6000000238418579
 

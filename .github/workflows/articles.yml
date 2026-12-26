@@ -1,0 +1,83 @@
+name: Articles
+
+# Picks the most read articles and their subjects' official websites from
+# Wikimedia's public dumps, and publishes them as the "articles" release, from
+# which the "Web index" workflow builds the index. The dumps are 40 GB, so this
+# runs once a month, a few files at a time.
+on:
+  schedule:
+    - cron: "41 2 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: articles
+
+jobs:
+  pick:
+    name: Pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get install -yq lbzip2 && pip install orjson
+      - name: Read this part of the dump
+        shell: bash
+        run: |
+          mkdir picked
+          python hosted/articles.py list > files.txt
+          wc -l files.txt
+          awk "NR % 8 == ${{ matrix.part }}" files.txt | while read -r url; do
+            name=$(basename "$url" .json.bz2)
+            for attempt in 1 2 3; do
+              curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc |
+                python hosted/articles.py pick 5000 > "picked/$name.jsonl" && break
+              [ "$attempt" -lt 3 ] && sleep 60
+            done
+            date -u +"%T $name $(wc -l < "picked/$name.jsonl")"
+          done
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: picked-${{ matrix.part }}
+          path: picked
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the parts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: picked-*
+          path: picked
+          merge-multiple: true
+      - name: Merge
+        run: |
+          python hosted/articles.py merge 250000 picked/*.jsonl
+          [ "$(wc -l < articles.jsonl)" -ge 200000 ]
+          [ "$(wc -l < sites.jsonl)" -ge 5000 ]
+          tar -czf articles.tar.gz articles.jsonl sites.jsonl
+          ls -l articles.tar.gz
+      - name: Publish as a release
+        run: |
+          gh release view articles >/dev/null 2>&1 || gh release create articles --latest=false --target main \
+            --title "Articles" --notes "The most read articles of the English Wikipedia (CC BY-SA 4.0, https://en.wikipedia.org), shortened, and official websites from Wikidata (CC0). Input of the Web index workflow."
+          gh release upload articles articles.tar.gz --clobber

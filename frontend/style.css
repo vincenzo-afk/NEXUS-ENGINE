@@ -223,9 +223,6 @@ body:not(.has-results) .tabs-bar { display: none; }
 .notice { padding: 20px 0; }
 .notice p { margin: 8px 0 16px; color: var(--muted); }
 .notice pre { margin-bottom: 20px; padding: 12px 16px; overflow-x: auto; border-radius: 10px; background: var(--soft); font: .875rem ui-monospace, Consolas, monospace; }
-.elsewhere { display: flex; flex-wrap: wrap; gap: 8px; }
-.elsewhere a { padding: 9px 18px; border: 1px solid var(--line); border-radius: 999px; }
-.elsewhere a:hover { background: var(--soft); }
 
 .correction { margin-bottom: 18px; font-size: 1.05rem; }
 .correction button { color: var(--link); font-weight: 650; }
@@ -238,6 +235,10 @@ body:not(.has-results) .tabs-bar { display: none; }
 .site-menu button { padding: 2px 8px; border-radius: 6px; color: var(--muted); }
 .site-menu button:hover { background: var(--soft); color: var(--text); }
 .site-more { font-size: 1rem; line-height: 1; }
+.summary { margin-bottom: 26px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); }
+.summary h2 { margin-bottom: 6px; font-size: 1.35rem; }
+.summary-source { margin-top: 10px; color: var(--muted); font-size: .8125rem; }
+.result-missing { margin-top: 2px; color: var(--muted); font-size: .8125rem; }
 .related { margin: 8px 0 24px; }
 .related h2 { margin-bottom: 12px; font-size: 1.1rem; }
 .related-list { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -251,6 +252,13 @@ body:not(.has-results) .tabs-bar { display: none; }
 .modal-box dl, .modal-box p { margin: 16px 0; }
 .modal-box dl > div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; }
 .modal-box dd { color: var(--muted); text-align: right; }
+.modal-wide { width: min(640px, 100%); }
+.modal-box h3 { margin: 18px 0 6px; font-size: .95rem; }
+.copy-row { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 12px; background: var(--soft); }
+.copy-row code { flex: 1; min-width: 0; font-size: .8125rem; overflow-wrap: anywhere; }
+.copy-row button { flex: none; }
+.modal-box .api-note { color: var(--muted); font-size: .85rem; }
+.modal-box .api-error { color: var(--text); font-weight: 600; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 .modal-box .menu-list { margin: 0 0 16px; }
@@ -286,10 +294,9 @@ body:not(.has-results) .tabs-bar { display: none; }
 /* Fingers need bigger targets than a mouse pointer. */
 @media (pointer: coarse) {
   .icon-btn, .search-submit, .menu-remove, .pages button { min-width: 44px; min-height: 44px; }
-  .tab, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .elsewhere a, .related-list a, .site-menu button { min-height: 44px; }
+  .tab, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .related-list a, .site-menu button { min-height: 44px; }
   .site-more { min-width: 44px; }
   .related-list a { display: inline-flex; align-items: center; }
-  .elsewhere a { display: inline-flex; align-items: center; }
   .has-results .search-box { height: 52px; border-radius: 26px; }
   /* Below 16px, iOS zooms in when a field gets focus. */
   .filters input, .filters select { font-size: 16px; }

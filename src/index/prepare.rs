@@ -29,6 +29,14 @@ pub struct PreparedDocument {
 }
 
 impl PreparedDocument {
+    /// Drops everything but the words, for large imports: similarity vectors
+    /// and named entities would take more room than the text itself.
+    pub fn keep_only_text(&mut self) {
+        self.vector = LexicalVector(Vec::new());
+        self.chunks = Vec::new();
+        self.entities = Vec::new();
+    }
+
     /// Analyzes `document`.
     pub fn new(document: Document) -> Self {
         let Document { mut metadata, content } = document;

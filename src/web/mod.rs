@@ -5,6 +5,7 @@
 pub mod canonical;
 pub mod crawler;
 pub mod feed;
+pub mod import;
 pub mod http;
 pub mod queue;
 #[cfg(feature = "headless_render")]

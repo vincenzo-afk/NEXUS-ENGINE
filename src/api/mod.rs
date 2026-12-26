@@ -12,6 +12,7 @@
 //! balancer rather than scaling this process directly (see the
 //! `distributed search` architecture note in the project README).
 
+pub mod agents;
 pub mod assets;
 pub mod opensearch;
 pub mod rate_limit;
@@ -138,6 +139,9 @@ struct ApiResult {
     score: f32,
     snippet: String,
     match_count: usize,
+    /// Words of the query that this page does not contain.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
     is_web: bool,
     is_onion: bool,
     /// `"fs"` or `"web"` — an explicit, self-describing companion to
@@ -157,6 +161,35 @@ struct ApiResult {
     /// comment on `ranking::reliability` for exactly what this is and
     /// isn't).
     reliability: Option<crate::ranking::reliability::ReliabilitySignals>,
+}
+
+/// What the subject of a search is, from the encyclopedia article about it.
+#[derive(Debug, Serialize)]
+struct Summary {
+    title: String,
+    text: String,
+    url: String,
+}
+
+/// The article named exactly like the query, if it is among the first few
+/// results.
+fn summarize(
+    index: &Index,
+    content_cache: &ContentCache,
+    results: &[search::engine::SearchResult],
+) -> Option<Summary> {
+    results.iter().take(3).filter(|r| r.title_is_query).find_map(|r| {
+        let page = index.web.get(r.doc_id)?;
+        if crate::webdoc::site_of(&page.domain) != "wikipedia.org" {
+            return None;
+        }
+        let content = content_cache.load(r.doc_id).ok()?;
+        Some(Summary {
+            title: page.title.trim_end_matches(" - Wikipedia").to_string(),
+            text: snippet::opening(&content)?,
+            url: page.url.clone(),
+        })
+    })
 }
 
 /// The full JSON response for `GET /search`.
@@ -181,6 +214,9 @@ struct ApiResponse {
     /// (in which case results are in their normal ranked order, not a
     /// broken partial rerank).
     ai_reranked: bool,
+    /// What the subject is, if the index has an article about exactly that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
     /// An instant-answer card for arithmetic/unit-conversion queries
     /// (`crate::answers::try_answer`), e.g. `"2 + 2"` or
     /// `"10 km to miles"`. `null` for ordinary queries — the frontend
@@ -350,14 +386,42 @@ fn any_of_sites(sites: Vec<String>) -> Option<QueryNode> {
     (!sites.is_empty()).then(|| QueryNode::Or(sites.into_iter().map(QueryNode::FilterSite).collect()))
 }
 
-/// Suggests narrowing the search by words that several of the best results,
-/// but not the query, have in their title or excerpt.
-fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
+/// Suggests narrower searches: `subjects` that begin with the query, subjects
+/// among the best results whose name contains it, and if those are few, the
+/// query with a word that several results, but not the query, have in their
+/// title or excerpt.
+fn related_searches(query: &str, results: &[ApiResult], subjects: Vec<String>) -> Vec<String> {
     const MAX_RELATED: usize = 6;
+    // Common in any text, and no help in narrowing down a search.
+    const FILLER: &[&str] = &[
+        "after", "also", "among", "article", "because", "before", "between", "called", "during",
+        "each", "ever", "first", "found", "from", "here", "home", "including", "known", "like",
+        "made", "main", "make", "many", "more", "most", "much", "name", "often", "other", "over",
+        "page", "part", "several", "since", "through", "under", "until", "used", "uses", "using",
+        "usually", "welcome", "well", "while", "within", "without",
+    ];
     if results.len() < 3 || query.contains(['"', ':', '(', '*', '~']) {
         return Vec::new();
     }
     let query_words: HashSet<String> = crate::text::words(query).map(|(_, word)| crate::text::normalize(word)).collect();
+    let mut related = subjects;
+    for result in results {
+        let title = crate::text::normalize(&result.title);
+        let end = [" - ", " | ", " ("].iter().filter_map(|end| title.find(end)).min().unwrap_or(title.len());
+        let subject = title[..end].trim();
+        let words: Vec<&str> = subject.split_whitespace().collect();
+        if words.len() > query_words.len()
+            && words.len() <= query_words.len() + 3
+            && query_words.iter().all(|word| words.contains(&word.as_str()))
+            && !related.iter().any(|known| known == subject)
+        {
+            related.push(subject.to_string());
+        }
+    }
+    related.truncate(MAX_RELATED);
+    if related.len() >= 3 {
+        return related;
+    }
     // Word -> (weight, number of results, first seen)
     let mut counts: HashMap<String, (usize, usize, usize)> = HashMap::new();
     for result in results {
@@ -369,6 +433,8 @@ fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
                 let useful = word.chars().count() >= 4
                     && word.chars().all(char::is_alphabetic)
                     && !crate::text::is_stopword(&word)
+                    && !crate::text::is_question_word(&word)
+                    && !FILLER.contains(&word.as_str())
                     && !domain.contains(&word)
                     // "rust" and "rusts" would find the same pages.
                     && !query_words.iter().any(|q| q.starts_with(&word) || word.starts_with(q.as_str()));
@@ -385,11 +451,9 @@ fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
     // excerpts alone bring up too many filler words.
     let mut words: Vec<_> = counts.into_iter().filter(|(_, (weight, pages, _))| *pages >= 2 && weight > pages).collect();
     words.sort_by_key(|(_, (weight, _, order))| (std::cmp::Reverse(*weight), *order));
-    words
-        .into_iter()
-        .take(MAX_RELATED)
-        .map(|(word, _)| format!("{} {word}", query.trim()))
-        .collect()
+    let narrowed = words.into_iter().map(|(word, _)| format!("{} {word}", query.trim()));
+    related.extend(narrowed.take(MAX_RELATED - related.len()));
+    related
 }
 
 /// How a server is reachable, and what it may therefore show.
@@ -402,6 +466,8 @@ pub struct ServeOptions {
     /// visitor's address. Only safe if every request comes through a proxy
     /// that sets it, which is why it has to be asked for.
     pub client_ip_header: Option<String>,
+    /// Issues API keys; without it nobody can create one.
+    pub key_signer: Option<agents::KeySigner>,
 }
 
 impl ServeOptions {
@@ -689,6 +755,24 @@ fn handle_request(
         return;
     }
 
+    if agents::handles(path) {
+        let client = rate_limit_client_key(
+            request.remote_addr(),
+            options.client_ip_header.as_deref().and_then(|name| header_value(&request, name)),
+        );
+        let service = agents::Service {
+            index,
+            content_cache,
+            ranking,
+            config,
+            personalization_cache,
+            rate_limiter,
+            options,
+        };
+        let (path, query) = (path.to_string(), query.to_string());
+        return service.respond(request, &path, &query, &client);
+    }
+
     if !matches!(request.method(), Method::Get | Method::Head) {
         let body = serde_json::to_string(&ApiError {
             error: "only GET is supported".to_string(),
@@ -748,6 +832,7 @@ fn handle_request(
                 // switch into Tor mode. `nexus tor --check` does the full
                 // live check when you actually want it.
                 "tor_configured": config.tor.enabled && !options.public,
+                "api_keys": options.key_signer.is_some() && !config.security.api_require_auth,
                 "ai_configured": config.ai.enabled && !config.ai.api_key.is_empty(),
             })
             .to_string();
@@ -988,7 +1073,8 @@ fn handle_request(
                             .map(|mode| search::SearchMode::from_query_param(mode))
                             .unwrap_or_default();
                         body.did_you_mean = suggesters.for_mode(index, mode).correct(&q);
-                        body.related = related_searches(&q, &body.results);
+                        let subjects = suggesters.for_mode(index, mode).continuations(&q, 3);
+                        body.related = related_searches(&q, &body.results, subjects);
                     }
                     let serialized = serde_json::to_string(&body).unwrap_or_default();
                     result_cache.put(cache_key, Arc::new(serialized.clone()));
@@ -1240,6 +1326,8 @@ fn run_search(
     filter_nodes.extend(any_of_sites(site_list(params.get("block"))).map(|sites| QueryNode::Not(Box::new(sites))));
     let mut ranking = ranking.clone();
     ranking.preferred_domains = site_list(params.get("prefer"));
+    // Someone who writes AND means every word.
+    ranking.partial_matches = !query_str.split_whitespace().any(|word| word == "AND");
     let ranking = &ranking;
     if let Some(date) = params.get("date") {
         if !date.is_empty() {
@@ -1321,6 +1409,7 @@ fn run_search(
     }
     let took_ms = if rerank_requested { started.elapsed().as_secs_f64() * 1000.0 } else { took_ms_pre_rerank };
 
+    let summary = if offset == 0 { summarize(index, content_cache, &results) } else { None };
     let results = results
         .into_iter()
         .enumerate()
@@ -1367,6 +1456,7 @@ fn run_search(
                 score: r.score,
                 snippet: snippet_text,
                 match_count: r.match_count,
+                missing: r.missing.clone(),
                 is_web: r.is_web,
                 is_onion: r.is_onion,
                 source_type: if r.is_web { "web".to_string() } else { "fs".to_string() },
@@ -1393,6 +1483,7 @@ fn run_search(
         results,
         has_more,
         ai_reranked,
+        summary,
         instant_answer: crate::answers::try_answer(query_str).as_ref().map(InstantAnswerJson::from),
         did_you_mean: None,
         related: Vec::new(),
@@ -1914,7 +2005,7 @@ mod tests {
 
     #[test]
     fn public_servers_hide_local_files_and_machine_access() {
-        let public = ServeOptions { public: true, client_ip_header: None };
+        let public = ServeOptions { public: true, ..Default::default() };
         let private = ServeOptions::default();
         for path in ["/open", "/metrics", "/view/C%3A%5Cnotes.txt"] {
             assert!(public.hides(path) && !private.hides(path), "{path}");

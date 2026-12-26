@@ -75,6 +75,10 @@ pub struct CrawlQueue {
     /// for the next one.
     #[serde(skip)]
     paused: HashSet<String>,
+    /// Domains that asked for a break: when it ends, and how often they have
+    /// asked in this run.
+    #[serde(skip)]
+    breaks: HashMap<String, (u128, u32)>,
     /// Per-domain minimum interval between fetches, in milliseconds.
     /// Populated from `robots.txt`'s `Crawl-delay` or a global default.
     pub domain_delay_millis: HashMap<String, u64>,
@@ -90,6 +94,7 @@ impl CrawlQueue {
             seen: HashSet::new(),
             last_fetch_millis: HashMap::new(),
             paused: HashSet::new(),
+            breaks: HashMap::new(),
             domain_delay_millis: HashMap::new(),
             default_delay_millis,
         }
@@ -166,7 +171,8 @@ impl CrawlQueue {
         }
         let delay = self.domain_delay_millis.get(domain).copied().unwrap_or(self.default_delay_millis);
         let last = self.last_fetch_millis.get(domain).copied().unwrap_or(0);
-        Some((last + u128::from(delay)).saturating_sub(now) as u64)
+        let break_ends = self.breaks.get(domain).map_or(0, |(end, _)| *end);
+        Some((last + u128::from(delay)).max(break_ends).saturating_sub(now) as u64)
     }
 
     /// How long until [`CrawlQueue::pop_ready`] has something to offer, or
@@ -180,6 +186,25 @@ impl CrawlQueue {
     /// domain need not rest.
     pub fn not_fetched(&mut self, entry: &QueueEntry) {
         self.last_fetch_millis.remove(&entry.domain);
+    }
+
+    /// Puts back an entry whose site answered "too many requests": the site
+    /// gets a break of `seconds`, or a growing one if it named none, and
+    /// slower requests from then on. A site that keeps asking is left alone
+    /// for the rest of the run.
+    pub fn too_many_requests(&mut self, entry: QueueEntry, seconds: Option<u64>) {
+        const MOST_BREAKS: u32 = 6;
+        const LONGEST_BREAK: u64 = 60;
+        let (end, count) = self.breaks.entry(entry.domain.clone()).or_default();
+        *count += 1;
+        let seconds = seconds.unwrap_or(5 << (*count).min(4)).max(1);
+        if *count > MOST_BREAKS || seconds > LONGEST_BREAK {
+            return self.pause_domain(entry);
+        }
+        *end = now_millis() + u128::from(seconds) * 1000;
+        let delay = self.domain_delay_millis.entry(entry.domain.clone()).or_insert(self.default_delay_millis);
+        *delay = (*delay * 3 / 2).max(*delay + 100);
+        self.heap.push(entry);
     }
 
     /// Puts a popped entry back and offers nothing more from its domain in
@@ -393,5 +418,22 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("queue.nxq")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_site_that_asks_for_a_break_gets_one() {
+        let mut queue = CrawlQueue::new(0);
+        queue.push("https://a.org/1".into(), "a.org".into(), 0, 0);
+        let entry = queue.pop_ready().unwrap();
+        queue.too_many_requests(entry, Some(20));
+        assert!(queue.pop_ready().is_none());
+        let wait = queue.millis_until_ready().unwrap();
+        assert!((15_000..=20_000).contains(&wait), "{wait}");
+        assert!(queue.domain_delay_millis["a.org"] > 0);
+        // Longer than a run should wait: left for the next one.
+        queue.push("https://b.org/1".into(), "b.org".into(), 0, 1);
+        let entry = queue.pop_ready().unwrap();
+        queue.too_many_requests(entry, Some(3600));
+        assert_eq!(queue.paused_len(), 1);
     }
 }

@@ -36,7 +36,23 @@ pub fn parse(input: &str) -> Result<QueryNode> {
             parser.pos
         )));
     }
-    Ok(node)
+    Ok(without_asking(node))
+}
+
+/// "How do vaccines work" asks about vaccines; few pages on them say "work".
+fn without_asking(node: QueryNode) -> QueryNode {
+    let is = |node: Option<&QueryNode>, words: &[&str]| {
+        matches!(node, Some(QueryNode::Term(word)) if words.contains(&word.as_str()))
+    };
+    match node {
+        QueryNode::And(mut words)
+            if words.len() > 2 && is(words.first(), &["how"]) && is(words.last(), &["work", "works"]) =>
+        {
+            words.pop();
+            QueryNode::And(words)
+        }
+        node => node,
+    }
 }
 
 struct Parser {
@@ -313,6 +329,14 @@ fn parse_duration(value: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_something_works_is_about_the_thing() {
+        let parsed = format!("{:?}", parse("how do vaccines work").unwrap());
+        assert!(parsed.contains("vaccines") && !parsed.contains("work"), "{parsed}");
+        assert!(format!("{:?}", parse("work life balance").unwrap()).contains("work"));
+        assert!(format!("{:?}", parse("how work").unwrap()).contains("work"));
+    }
 
     #[test]
     fn parses_single_word() {

@@ -82,6 +82,10 @@ pub struct RankingConfig {
     /// never read from or written to the settings file.
     #[serde(skip)]
     pub preferred_domains: Vec<String>,
+    /// When few pages contain every word, also show pages that contain most
+    /// of them. Set per search, like `preferred_domains`.
+    #[serde(skip)]
+    pub partial_matches: bool,
 }
 
 impl Default for RankingConfig {
@@ -114,6 +118,7 @@ impl Default for RankingConfig {
             .collect(),
             spam_domains: HashSet::new(),
             preferred_domains: Vec::new(),
+            partial_matches: false,
         }
     }
 }

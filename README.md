@@ -62,7 +62,7 @@ The executable parses CLI input and dispatches to the library modules. The HTTP 
 
 | Area | Verified technology |
 | --- | --- |
-| Language and edition | Rust 2021; package version `0.3.0`. [1] |
+| Language and edition | Rust 2021; package version `0.5.0`. [1] |
 | CLI | `clap` 4.4.18 with derived subcommands. [1] [2] |
 | HTTP and WebSocket | `tiny_http` 0.12 and `tungstenite` 0.21. [1] |
 | Crawl and extraction | `reqwest`, `scraper`, `quick-xml`, `pdf-extract`, and format-specific extractors. [1] |
@@ -127,6 +127,14 @@ nexus search "documentation" --mode web --limit 10
 
 The crawler’s defaults include `robots.txt` handling, a per-domain request delay, retry limits, response-size limits, and a per-domain page budget. Avoid `--ignore-robots` except for infrastructure you control. [2] [5]
 
+### Import pages in bulk
+
+```bash
+nexus import pages.jsonl
+```
+
+Each line is a JSON object with `url`, `title` and `text`, and optionally `aliases` (other names), `weight` (popularity) and `updated` (UNIX seconds). Run it after `crawl` and `pagerank`.
+
 ### Search across both sources
 
 ```bash
@@ -141,7 +149,9 @@ nexus search "release notes" --mode both --limit 10
 
 The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first. When nothing matches, the page links to the same search on other engines.
 
-Results come with spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
+Singular and plural forms find each other (`batteries`, `battery`), question words such as "how" need not appear on a page, and when few pages contain every word, pages with most of them follow, marked with what is missing. Put words in quotes to match them exactly, or write `AND` between them to require all.
+
+Results come with a summary when the index has a Wikipedia article about exactly the query, spelling suggestions, related searches, instant answers (sums, units, percentages, number bases, colours, days until a date) and bangs such as `!w cats`. The `⋯` button next to a result prefers or blocks its site, and *Filters* searches a group of sites. These choices, like the search history, stay in the browser. If an AI service is configured, a button answers the question from the pages found.
 
 ### Desktop, Android and other devices
 
@@ -176,6 +186,10 @@ nexus serve --bind 127.0.0.1:8080
 | --- | --- | --- |
 | `GET` | `/health` | Reports index and service health. |
 | `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites. |
+| `POST` | `/api/keys` | Creates an API key. |
+| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 100), `page` and `site`. |
+| `GET` | `/api/v1/page?url=...` | Returns the stored text of a result; needs a key. |
+| `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search` and `read_page`. A key is optional. |
 | `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
 | `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
@@ -193,6 +207,18 @@ curl --get 'http://127.0.0.1:8080/search' \
 curl --get 'http://127.0.0.1:8080/suggest' \
   --data-urlencode 'prefix=rust'
 ```
+
+### API keys and AI agents
+
+Choose *API for AI agents* at the bottom of the web interface, or:
+
+```bash
+key=$(curl -s -X POST http://127.0.0.1:8080/api/keys | jq -r .key)
+curl -H "Authorization: Bearer $key" 'http://127.0.0.1:8080/api/v1/search?q=solar+eclipse&limit=5'
+```
+
+A key allows 120 requests a minute. Agents that support MCP can instead connect to
+`http://127.0.0.1:8080/mcp`. See [docs/hosting.md](docs/hosting.md#api-keys) for keys on a public server.
 
 The HTTP API applies bounded request processing and has configurable rate limiting, authentication, and CORS behavior. Public deployments should terminate TLS and introduce an appropriate reverse proxy or gateway rather than directly exposing the native development-oriented server. [3] [5]
 

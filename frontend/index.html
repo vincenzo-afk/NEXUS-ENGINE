@@ -121,6 +121,11 @@
         <button id="ai-ask" class="btn" type="button">Answer from these pages</button>
         <div id="ai-text" aria-live="polite"></div>
       </div>
+      <section id="summary" class="summary" aria-labelledby="summary-title" hidden>
+        <h2 id="summary-title"></h2>
+        <p id="summary-text"></p>
+        <p class="summary-source">From <a id="summary-link" rel="noopener noreferrer">Wikipedia</a>, licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" rel="noopener noreferrer">CC BY-SA 4.0</a></p>
+      </section>
       <div id="results-list" class="results" role="list"></div>
       <section id="related" class="related" aria-label="Related searches" hidden>
         <h2>Related searches</h2>
@@ -133,7 +138,6 @@
       <h2 id="empty-title"></h2>
       <p id="empty-message"></p>
       <pre id="empty-command" hidden></pre>
-      <div id="elsewhere"><p>Try this search on</p><div id="elsewhere-links" class="elsewhere"></div></div>
     </section>
 
     <section id="error-section" class="notice" role="alert" hidden>
@@ -146,6 +150,7 @@
   <footer class="foot">
     <span>No tracking. No ads.</span>
     <span>
+      <button id="api-open" class="text-btn" type="button" hidden>API for AI agents</button>
       <button id="whats-new-open" class="text-btn" type="button">What's new</button>
       <button id="shortcuts-open" class="text-btn" type="button">Keyboard shortcuts</button>
     </span>
@@ -164,6 +169,28 @@
       <h2>What's new</h2>
       <div id="whats-new-list" class="whats-new-list"></div>
       <button id="whats-new-close" class="btn" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="api" class="modal" role="dialog" aria-modal="true" aria-label="API for AI agents" hidden>
+    <div class="modal-box modal-wide">
+      <h2>API for AI agents</h2>
+      <p>Let your own programs and AI agents search with Nexus. Create a key; no account is needed.</p>
+      <button id="api-create" class="btn" type="button">Create API key</button>
+      <p id="api-error" class="api-error" role="alert" hidden></p>
+      <div id="api-created" hidden>
+        <p>Copy your key now. Nexus does not keep a copy, so it cannot be shown again.</p>
+        <div class="copy-row"><code id="api-key"></code><button class="text-btn" type="button" data-copy="api-key">Copy</button></div>
+      </div>
+      <h3>Search</h3>
+      <div class="copy-row"><code id="api-search"></code><button class="text-btn" type="button" data-copy="api-search">Copy</button></div>
+      <h3>Read a page from the results</h3>
+      <div class="copy-row"><code id="api-page"></code><button class="text-btn" type="button" data-copy="api-page">Copy</button></div>
+      <h3>MCP server</h3>
+      <p>Agents that support the Model Context Protocol can connect to this address. A key is optional there and raises the limit.</p>
+      <div class="copy-row"><code id="api-mcp"></code><button class="text-btn" type="button" data-copy="api-mcp">Copy</button></div>
+      <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code> or <code>site</code> to a search. Keep keys out of public code.</p>
+      <button id="api-close" class="btn" type="button">Close</button>
     </div>
   </div>
 

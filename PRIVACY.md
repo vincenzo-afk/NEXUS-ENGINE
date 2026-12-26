@@ -15,6 +15,9 @@ can control in `config.toml`.
   never to a Nexus-operated server, because there isn't one.
 - **No tracking cookies.** The bundled frontend and search API don't set
   cookies or any other cross-session tracking identifier.
+- **API keys are anonymous and not stored.** A key holds a random number and a
+  signature, nothing about who created it. The server keeps a count of recent
+  requests per key and address in memory, only to limit them.
 - **No third-party analytics.** No embedded analytics, ad, or tracking
   scripts of any kind.
 

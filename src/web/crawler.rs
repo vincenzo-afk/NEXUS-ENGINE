@@ -44,7 +44,7 @@ pub struct CrawlOptions {
 }
 
 /// The longest the crawler sits idle until some site may be asked again.
-const MAX_WAIT_MILLIS: u64 = 30_000;
+const MAX_WAIT_MILLIS: u64 = 60_000;
 
 /// A summary of what happened during a crawl, printed by the CLI and
 /// returned by the search API's crawl-trigger endpoint (if enabled).
@@ -242,6 +242,11 @@ impl WebCrawler {
                 }
             };
 
+            if response.status == 429 {
+                debug!("{} asked for a break ({:?} s)", entry.domain, response.retry_after);
+                queue.too_many_requests(entry, response.retry_after);
+                continue;
+            }
             report.pages_fetched += 1;
             *pages_per_domain.entry(entry.domain.clone()).or_insert(0) += 1;
 

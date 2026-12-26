@@ -46,45 +46,117 @@ pub fn generate(path: &Path, terms: &HashSet<String>) -> Result<Snippet> {
 pub fn generate_from_content(content: &str, terms: &HashSet<String>) -> Snippet {
     // The excerpt keeps the document's own capitalisation; only the comparison
     // with the (normalized) query terms ignores it.
-    let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut wanted: Vec<&str> = terms
+    let (content, sentences) = join_lines(content);
+    let mut words: Vec<&str> = terms
         .iter()
         .map(String::as_str)
         .filter(|term| !text::is_unindexable(term))
         .collect();
-    wanted.sort_unstable();
+    // "who invented it" is not about the word "who".
+    if words.iter().any(|word| !text::is_question_word(word)) {
+        words.retain(|word| !text::is_question_word(word));
+    }
+    words.sort_unstable();
+    // "vaccines" is found as "vaccine" too, and highlighted the same way.
+    let wanted: Vec<(String, usize)> = words
+        .iter()
+        .enumerate()
+        .flat_map(|(term, word)| {
+            let forms = std::iter::once(word.to_string()).chain(text::other_forms(word));
+            forms.map(move |form| (form, term))
+        })
+        .collect();
     let matches: Vec<TermMatch> = text::words(&content)
         .filter_map(|(start, word)| {
-            let term = if word.is_ascii() {
-                wanted.iter().position(|w| w.eq_ignore_ascii_case(word))?
+            let (_, term) = if word.is_ascii() {
+                wanted.iter().find(|(w, _)| w.eq_ignore_ascii_case(word))?
             } else {
                 let word = text::normalize(word);
-                wanted.iter().position(|&w| w == word)?
+                wanted.iter().find(|(w, _)| *w == word)?
             };
-            Some(TermMatch { start, end: start + word.len(), term })
+            Some(TermMatch { start, end: start + word.len(), term: *term })
         })
         .collect();
 
     if matches.is_empty() {
-        let preview: String = content.chars().take(CONTEXT_CHARS * 2).collect();
+        let start = sentences.first().map_or(0, |sentence| sentence.start);
+        let preview: String = content[start..].chars().take(CONTEXT_CHARS * 2).collect();
         return Snippet {
             text: preview,
             total_matches: 0,
         };
     }
 
-    let anchor = best_anchor(&matches, wanted.len());
-    let start = anchor.start.saturating_sub(CONTEXT_CHARS);
-    let end = (anchor.end + CONTEXT_CHARS).min(content.len());
+    let anchor = best_anchor(&matches, words.len(), &sentences);
+    let mut start = anchor.start.saturating_sub(CONTEXT_CHARS);
+    let mut end = anchor.end + CONTEXT_CHARS;
+    if let Some(sentence) = containing(&sentences, anchor.start) {
+        // Begin where the text begins, if that is near, and never with the
+        // menu or heading in front of it.
+        if start < sentence.start + CONTEXT_CHARS / 2 {
+            start = sentence.start;
+            end = end.max(start + 2 * CONTEXT_CHARS);
+        }
+    }
 
     // Clamp to char boundaries since we're slicing a UTF-8 string by byte offset.
     let start = word_start(&content, clamp_to_char_boundary(&content, start, false));
     let end = word_end(&content, clamp_to_char_boundary(&content, end, true));
 
     Snippet {
-        text: highlight_window(&content, start..end, &matches),
+        text: highlight_window(&content, start..end, &matches, sentences.iter().any(|s| s.start == start)),
         total_matches: matches.len(),
     }
+}
+
+/// The opening paragraph of a page, for showing what its subject is without
+/// opening it. `None` if the page has no running text.
+pub fn opening(content: &str) -> Option<String> {
+    const SHORTEST: usize = 80;
+    const LONGEST: usize = 420;
+    let (content, sentences) = join_lines(content);
+    let range = sentences.into_iter().find(|range| range.len() >= SHORTEST)?;
+    let paragraph = &content[range];
+    if paragraph.len() <= LONGEST {
+        return Some(paragraph.to_string());
+    }
+    let cut = &paragraph[..clamp_to_char_boundary(paragraph, LONGEST, false)];
+    // End with a whole sentence, unless that leaves next to nothing.
+    Some(match cut.rfind(". ").filter(|&at| at >= SHORTEST) {
+        Some(at) => cut[..=at].to_string(),
+        None => format!("{}...", &cut[..cut.rfind(' ').unwrap_or(cut.len())]),
+    })
+}
+
+/// Joins the lines of `content` with single spaces. Also returns where the
+/// lines ended up that are running text rather than headings, menu entries or
+/// table rows.
+fn join_lines(content: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut joined = String::with_capacity(content.len());
+    let mut sentences = Vec::new();
+    for line in content.lines() {
+        let mut words = 0;
+        let mut start = joined.len();
+        for word in line.split_whitespace() {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            if words == 0 {
+                start = joined.len();
+            }
+            joined.push_str(word);
+            words += 1;
+        }
+        if words >= 8 && joined.ends_with(['.', '!', '?', ':', ')', '"', '\u{201d}']) {
+            sentences.push(start..joined.len());
+        }
+    }
+    (joined, sentences)
+}
+
+fn containing(sentences: &[std::ops::Range<usize>], offset: usize) -> Option<&std::ops::Range<usize>> {
+    let next = sentences.partition_point(|sentence| sentence.start <= offset);
+    sentences[..next].last().filter(|sentence| offset < sentence.end)
 }
 
 /// One occurrence of a query term, as a byte range of the text.
@@ -97,12 +169,16 @@ struct TermMatch {
 }
 
 /// Picks the match whose `CONTEXT_CHARS`-radius window contains the
-/// greatest number of *distinct* query terms (ties broken by earliest
-/// position), so the returned snippet reads like the sentence most
+/// greatest number of *distinct* query terms (ties broken in favour of
+/// running text, then the earliest position), so the returned snippet reads like the sentence most
 /// representative of the match rather than just wherever the first term
 /// happened to appear. Matches are in text order, so the window's edges only
 /// move forward and the whole scan is linear.
-fn best_anchor(matches: &[TermMatch], term_count: usize) -> TermMatch {
+fn best_anchor(
+    matches: &[TermMatch],
+    term_count: usize,
+    sentences: &[std::ops::Range<usize>],
+) -> TermMatch {
     let mut occurrences = vec![0usize; term_count];
     let mut distinct = 0;
     let (mut first, mut past) = (0, 0);
@@ -120,8 +196,9 @@ fn best_anchor(matches: &[TermMatch], term_count: usize) -> TermMatch {
             distinct -= usize::from(*count == 0);
             first += 1;
         }
-        if distinct > best_score {
-            best_score = distinct;
+        let score = 2 * distinct + usize::from(containing(sentences, candidate.start).is_some());
+        if score > best_score {
+            best_score = score;
             best = *candidate;
         }
     }
@@ -157,9 +234,14 @@ fn word_end(s: &str, offset: usize) -> usize {
 
 /// Copies `range` of `content`, wrapping each match in `**...**` markers and
 /// marking the ends that were cut off.
-fn highlight_window(content: &str, range: std::ops::Range<usize>, matches: &[TermMatch]) -> String {
+fn highlight_window(
+    content: &str,
+    range: std::ops::Range<usize>,
+    matches: &[TermMatch],
+    starts_sentence: bool,
+) -> String {
     let mut result = String::with_capacity(range.len() + 16);
-    if range.start > 0 {
+    if range.start > 0 && !starts_sentence {
         result.push_str("...");
     }
     let mut cursor = range.start;
@@ -226,5 +308,23 @@ mod tests {
         assert!(snippet.contains("The **Rust** Programming Language"), "{snippet}");
         assert!(snippet.starts_with("...Alpha ") && snippet.ends_with(" Omega..."), "{snippet}");
         assert_eq!(generate_from_content("Rust", &terms).text, "**Rust**");
+    }
+
+    #[test]
+    fn prefers_sentences_to_menus_and_highlights_other_forms() {
+        let page = "Contents \n Vaccine history \n A vaccine is a preparation that provides immunity to a disease. \n More";
+        let terms = HashSet::from(["vaccines".to_string()]);
+        let text = generate_from_content(page, &terms).text;
+        assert!(text.starts_with("A **vaccine** is a preparation"), "{text}");
+        assert_eq!(opening(page), None);
+    }
+
+    #[test]
+    fn opening_ends_with_a_whole_sentence() {
+        let first = "The tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France, named after its engineer.";
+        let page = format!("Tower \n Height 330 m \n {first} {}end.", "It is known all over the world. é ".repeat(20));
+        let text = opening(&page).unwrap();
+        assert!(text.starts_with(first) && text.ends_with('.') && text.len() <= 420, "{text}");
+        assert_eq!(opening("Menu \n Home"), None);
     }
 }
