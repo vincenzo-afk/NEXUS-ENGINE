@@ -10,8 +10,9 @@ get a preview address.
 | --- | --- |
 | `Dockerfile.vercel` | Compiles Nexus and packs it with the index into one image |
 | `.github/workflows/web-index.yml` | Builds the index and publishes it as the `web-index` release |
+| `src/api/topics.rs` | The sites behind the Recipes, Health and Shopping tabs |
 | `.github/workflows/articles.yml` | Once a month, picks the most read articles from Wikimedia's dumps and publishes them as the `articles` release |
-| `hosted/articles.py` | Reads those dumps and finds the official website of each subject in Wikidata |
+| `hosted/articles.py` | Reads those dumps, finds the official website of each subject in Wikidata, and fetches recipes and health topics |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
 | `hosted/sites.jsonl` | Well-known websites that Wikidata lacks or lists with another address |
 | `hosted/nexus.toml` | Crawl limits, allowed sites and ranking |
@@ -26,7 +27,16 @@ deployment fails, the site stays as it was.
 
 Article texts are from the English Wikipedia (CC BY-SA 4.0), shortened, and every
 result links to its article. Official websites and their descriptions are from
-Wikidata (CC0).
+Wikidata (CC0). Recipes are from the Wikibooks Cookbook (CC BY-SA 4.0) and health
+topics from MedlinePlus (public domain).
+
+## News, pictures and cards
+
+`[live] enabled = true` in `hosted/nexus.toml` turns these on. The feeds are listed
+in `src/live/news.rs`; the server fetches them at the first visit and again after ten
+minutes. All services used are free and need no key. Open-Meteo is free for
+non-commercial use only: a site that earns money needs its paid plan.
+[PRIVACY.md](../PRIVACY.md#live-information) lists what each service is sent.
 
 ## Speed
 
@@ -74,11 +84,17 @@ link to *What's new*.
 
 ## Adding pages
 
-Add addresses to `hosted/seeds.txt` and the domain to `allowed_domains` in `hosted/nexus.toml`. To try it locally:
+Add addresses to `hosted/seeds.txt` and the domain to `allowed_domains` in
+`hosted/nexus.toml`. If the site belongs in a tab, also add it to `src/api/topics.rs`.
+The crawl takes up to 50 minutes and honours each site's `robots.txt`; sites that
+refuse crawlers are left out. To try it locally:
 
 ```sh
 mkdir /tmp/data /tmp/import
 gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/import
+python3 hosted/articles.py health > /tmp/import/health.jsonl
+url=$(python3 hosted/articles.py list enwikibooks_content)
+curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py cookbook > /tmp/import/cookbook.jsonl
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
 cp hosted/*.txt hosted/sites.jsonl hosted/articles.py /tmp
 NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000

@@ -50,6 +50,8 @@ pub mod cli;
 #[cfg(not(target_family = "wasm"))]
 pub mod federation;
 #[cfg(not(target_family = "wasm"))]
+pub mod live;
+#[cfg(not(target_family = "wasm"))]
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 pub mod network;

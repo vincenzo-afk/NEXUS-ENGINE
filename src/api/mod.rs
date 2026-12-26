@@ -18,6 +18,7 @@ pub mod opensearch;
 pub mod rate_limit;
 pub mod request_queue;
 pub mod result_cache;
+pub mod topics;
 pub mod websocket;
 
 use crate::api::rate_limit::RateLimiter;
@@ -230,6 +231,9 @@ struct ApiResponse {
     /// Narrower searches suggested by what the best results are about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<String>,
+    /// Whether `/card` may have an answer to this query.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    card: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -332,7 +336,7 @@ fn request_is_authorized(request: &tiny_http::Request, config: &Config) -> bool 
 }
 
 fn is_protected_api_path(path: &str) -> bool {
-    matches!(path, "/search" | "/suggest" | "/ask" | "/metrics" | "/open" | "/view")
+    matches!(path, "/search" | "/suggest" | "/news" | "/images" | "/card" | "/ask" | "/metrics" | "/open" | "/view")
         || path.starts_with("/view/")
 }
 
@@ -544,12 +548,15 @@ struct Snapshot {
     index: Index,
     suggesters: Suggesters,
     results: crate::api::result_cache::ResultCache<Arc<String>>,
+    /// Names of the topics that can be searched on their own.
+    topics: Vec<&'static str>,
 }
 
 impl Snapshot {
     fn new(index: Index) -> Self {
         Snapshot {
             suggesters: Suggesters::default(),
+            topics: topics::available(&index),
             index,
             results: crate::api::result_cache::ResultCache::new(500, std::time::Duration::from_secs(30)),
         }
@@ -650,6 +657,8 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, option
         config.personal_model_path.clone(),
     ));
 
+    let news_and_more = Arc::new(crate::live::Live::from_config(config)?);
+
     let config = Arc::new(config.clone());
 
     let server = Server::http(bind)
@@ -673,7 +682,11 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, option
         first.suggesters.for_mode(&first.index, search::SearchMode::Web);
     });
 
+    let first_news = Arc::clone(&news_and_more);
+    std::thread::spawn(move || first_news.as_ref().as_ref().map(|live| live.news("", None, 0, 0).total));
+
     for request in server.incoming_requests() {
+        let news_and_more = Arc::clone(&news_and_more);
         let snapshot = live.current();
         let content_cache = Arc::clone(&content_cache);
         let ranking = Arc::clone(&ranking);
@@ -699,6 +712,8 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, option
                 &config,
                 f_dir,
                 &options,
+                news_and_more.as_ref().as_ref(),
+                &snapshot.topics,
             );
         });
     }
@@ -720,6 +735,8 @@ fn handle_request(
     config: &Config,
     frontend_dir: Option<PathBuf>,
     options: &ServeOptions,
+    live: Option<&crate::live::Live>,
+    topics: &[&'static str],
 ) {
     metrics.counter("http_requests_total").inc();
     let url = request.url().to_string();
@@ -784,6 +801,7 @@ fn handle_request(
             personalization_cache,
             rate_limiter,
             options,
+            live,
         };
         let (path, query) = (path.to_string(), query.to_string());
         return service.respond(request, &path, &query, &client);
@@ -849,6 +867,9 @@ fn handle_request(
                 // live check when you actually want it.
                 "tor_configured": config.tor.enabled && !options.public,
                 "api_keys": options.key_signer.is_some() && !config.security.api_require_auth,
+                // Whether /news, /images and /card work here.
+                "live": live.is_some(),
+                "topics": topics,
                 "ai_configured": config.ai.enabled && !config.ai.api_key.is_empty(),
             })
             .to_string();
@@ -889,6 +910,28 @@ fn handle_request(
                 .unwrap_or_else(|| "http://localhost:8080".to_string());
             let xml = opensearch::generate_opensearch_xml(&bind);
             let mut response = Response::from_string(xml).with_header(xml_header);
+            if send_cors {
+                response = response.with_header(cors_header);
+            }
+            let _ = request.respond(response);
+        }
+        "/news" | "/images" | "/card" => {
+            let (status, body) = match live {
+                None => (404, r#"{"error":"live information is turned off on this server"}"#.to_string()),
+                Some(_) if !rate_limiter.consume_custom(&format!("live:{client_ip}"), 30, 60, 60) => {
+                    (429, r#"{"error":"rate limit exceeded, please slow down"}"#.to_string())
+                }
+                Some(live) => answer_live(live, rate_limiter, path, &options.params(query)),
+            };
+            // Kept shorter than search results, as news go stale.
+            let caching = match (status, options.public) {
+                (200, true) => "public, max-age=120, s-maxage=600, stale-while-revalidate=600",
+                _ => "no-store",
+            };
+            let mut response = Response::from_string(body)
+                .with_status_code(status)
+                .with_header(json_header)
+                .with_header(static_header("Cache-Control", caching));
             if send_cors {
                 response = response.with_header(cors_header);
             }
@@ -1094,6 +1137,7 @@ fn handle_request(
                         body.did_you_mean = suggesters.for_mode(index, mode).correct(&q);
                         let subjects = suggesters.for_mode(index, mode).continuations(&q, 3);
                         body.related = related_searches(&q, &body.results, subjects);
+                        body.card = live.is_some() && crate::live::cards::parse(&q).is_some();
                     }
                     let serialized = serde_json::to_string(&body).unwrap_or_default();
                     result_cache.put(cache_key, Arc::new(serialized.clone()));
@@ -1317,6 +1361,42 @@ fn handle_request(
     }
 }
 
+/// Answers `/news`, `/images` and `/card` with a status and JSON.
+fn answer_live(
+    live: &crate::live::Live,
+    rate_limiter: &RateLimiter,
+    path: &str,
+    params: &HashMap<String, String>,
+) -> (u16, String) {
+    const PER_PAGE: usize = 20;
+    const MAX_PAGE: usize = 50;
+    let failure = |status, error: String| (status, serde_json::to_string(&ApiError { error }).unwrap_or_default());
+    let query = params.get("q").map(|q| q.trim()).unwrap_or_default();
+    let page = params.get("p").and_then(|p| p.parse().ok()).unwrap_or(1).clamp(1, MAX_PAGE);
+    if query.is_empty() && path != "/news" {
+        return failure(400, "missing required query parameter 'q'".to_string());
+    }
+    if let Err(e) = rate_limiter.validate_query(query) {
+        return failure(400, e);
+    }
+    let answer = match path {
+        "/news" => {
+            let topic = params.get("topic").map(String::as_str).filter(|topic| !topic.is_empty());
+            let found = live.news(query, topic, (page - 1) * PER_PAGE, PER_PAGE);
+            Ok(serde_json::to_string(&found).unwrap_or_default())
+        }
+        "/images" => live.images(query, page),
+        _ => live.card(query).map(|card| card.unwrap_or_else(|| "null".to_string())),
+    };
+    answer.map_or_else(
+        |e| {
+            log::warn!("{path}: {e}");
+            failure(502, "the service behind this is not answering, please try again".to_string())
+        },
+        |body| (200, body),
+    )
+}
+
 fn run_search(
     index: &Index,
     content_cache: &ContentCache,
@@ -1349,6 +1429,10 @@ fn run_search(
         filter_nodes.extend(filetype_filter(filetype));
     }
     filter_nodes.extend(any_of_sites(site_list(params.get("site"))));
+    if let Some(topic) = params.get("topic").filter(|topic| !topic.is_empty()) {
+        let topic = topics::find(topic).ok_or_else(|| crate::error::NexusError::Other(format!("unknown topic: {topic}")))?;
+        filter_nodes.extend(any_of_sites(topic.sites.iter().map(|site| site.to_string()).collect()));
+    }
     filter_nodes.extend(any_of_sites(site_list(params.get("block"))).map(|sites| QueryNode::Not(Box::new(sites))));
     let mut ranking = ranking.clone();
     ranking.preferred_domains = site_list(params.get("prefer"));
@@ -1513,6 +1597,7 @@ fn run_search(
         instant_answer: crate::answers::try_answer(query_str).as_ref().map(InstantAnswerJson::from),
         did_you_mean: None,
         related: Vec::new(),
+        card: false,
     })
 }
 
@@ -2111,5 +2196,6 @@ mod tests {
         assert_eq!(domains("prefer", "b.example")[0], "b.example");
         assert_eq!(domains("site", "a.example,b.example").len(), 2);
         assert_eq!(domains("site", " , ").len(), 3);
+        assert!(domains("topic", "recipes").is_empty());
     }
 }

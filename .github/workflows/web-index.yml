@@ -27,7 +27,7 @@ jobs:
   crawl:
     name: Crawl
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -35,13 +35,25 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked --bin nexus
+      - name: Fetch recipes and health topics
+        shell: bash
+        run: |
+          sudo apt-get install -yq lbzip2
+          mkdir import
+          python3 hosted/articles.py list enwikibooks_content | while read -r url; do
+            curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py cookbook
+          done > import/cookbook.jsonl
+          python3 hosted/articles.py health > import/health.jsonl
+          wc -l import/*.jsonl
+          [ "$(wc -l < import/cookbook.jsonl)" -ge 1000 ]
+          [ "$(wc -l < import/health.jsonl)" -ge 500 ]
       - name: Crawl and import
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sudo install -d -o "$USER" /data
           gh release download articles --pattern articles.tar.gz
-          mkdir import && tar -xzf articles.tar.gz -C import
+          tar -xzf articles.tar.gz -C import
           NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 150000
           tar -czf web-index.tar.gz -C /data index.nxi pages
           ls -l web-index.tar.gz

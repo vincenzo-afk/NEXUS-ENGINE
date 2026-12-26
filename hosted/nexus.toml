@@ -53,7 +53,9 @@ safety_block_threshold = 0.6000000238418579
 
 [web_crawl]
 user_agent = "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"
-max_pages = 600
+max_pages = 4500
+max_minutes = 50
+languages = ["en"]
 max_depth = 2
 default_delay_millis = 1000
 timeout_seconds = 12
@@ -89,7 +91,6 @@ allowed_domains = [
     "esa.int",
     "cdc.gov",
     "nih.gov",
-    "medlineplus.gov",
     "who.int",
     "un.org",
     "unesco.org",
@@ -100,9 +101,50 @@ allowed_domains = [
     "eff.org",
     "mozilla.org",
     "archive.org",
+    "nhs.uk",
+    "my.clevelandclinic.org",
+    "healthline.com",
+    "webmd.com",
+    "medicalnewstoday.com",
+    "cancer.gov",
+    "nemours.org",
+    "betterhealth.vic.gov.au",
+    "healthdirect.gov.au",
+    "familydoctor.org",
+    "bbcgoodfood.com",
+    "indianhealthyrecipes.com",
+    "hebbarskitchen.com",
+    "vegrecipesofindia.com",
+    "recipetineats.com",
+    "budgetbytes.com",
+    "sallysbakingaddiction.com",
+    "loveandlemons.com",
+    "minimalistbaker.com",
+    "kingarthurbaking.com",
+    "themealdb.com",
+    "sanjeevkapoor.com",
+    "tarladalal.com",
+    "smittenkitchen.com",
+    "flipkart.com",
+    "target.com",
+    "bestbuy.com",
+    "ikea.com",
+    "apple.com",
+    "samsung.com",
+    "oneplus.in",
+    "decathlon.in",
+    "nike.in",
+    "dell.com",
+    "lego.com",
+    "gsmarena.com",
+    "rtings.com",
+    "consumerreports.org",
+    "techradar.com",
+    "tomsguide.com",
+    "ifixit.com",
 ]
 max_page_size_bytes = 4194304
-max_pages_per_domain = 16
+max_pages_per_domain = 60
 discover_sitemaps = false
 discover_feeds = false
 onion_only = false
@@ -127,6 +169,9 @@ enabled = false
 bind_address = "127.0.0.1:8081"
 max_connections = 100
 message_rate_limit = 60
+
+[live]
+enabled = true
 
 [tor]
 enabled = false

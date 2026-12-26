@@ -2,7 +2,7 @@
 # Builds the web index of the hosted site.
 #
 # usage: build-index.sh <folder with nexus.toml and seeds.txt> <data folder>
-#                      <folder with articles.jsonl and sites.jsonl> <articles>
+#                      <folder with the .jsonl files of articles.py> <articles>
 set -eu
 hosted=$1
 data=$2
@@ -14,7 +14,8 @@ nexus=${NEXUS_BIN:-nexus}
 "$nexus" crawl --config "$hosted/nexus.toml" --seed-file "$hosted/seeds.txt"
 "$nexus" pagerank --config "$hosted/nexus.toml"
 
-# Official websites and the most read encyclopedia articles, most read first.
+# Official websites, recipes, health topics and the most read encyclopedia
+# articles, most read first.
 # After `pagerank`, which would overwrite how sought after they are.
 python3 "$hosted/articles.py" select "$articles" "$hosted/sites.jsonl" "$import" |
     "$nexus" import --config "$hosted/nexus.toml" -

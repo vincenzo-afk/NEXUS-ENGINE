@@ -542,12 +542,13 @@ fn is_boilerplate(url: &str) -> bool {
         && words.any(|word| BOILERPLATE.contains(&word))
 }
 
-/// Whether the query asks for particular sites. Such a search is meant to
-/// return as much from them as it can.
+/// Whether the query asks for one particular site. Such a search is meant to
+/// return as much from it as it can; one in a group of sites is not.
 fn names_a_site(query: &QueryNode) -> bool {
     match query {
         QueryNode::FilterSite(_) => true,
-        QueryNode::And(children) | QueryNode::Or(children) => children.iter().any(names_a_site),
+        QueryNode::And(children) => children.iter().any(names_a_site),
+        QueryNode::Or(children) => children.len() == 1 && names_a_site(&children[0]),
         _ => false,
     }
 }
@@ -575,6 +576,8 @@ fn spread_sites(ranked: &mut [Ranked], preferred: &[String]) {
         |web: &WebPageMeta| preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site));
     let factors = |site: &str| match site {
         "wikipedia.org" => (FURTHER_ARTICLE_FACTOR, LEAST_ARTICLE_FACTOR),
+        // Also one page per subject, but among many sites on the same.
+        "wikibooks.org" | "medlineplus.gov" => (0.85, 0.4),
         _ => (FURTHER_RESULT_FACTOR, LEAST_FACTOR),
     };
     let mut seen: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();

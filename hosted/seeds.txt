@@ -33,16 +33,65 @@ https://www.w3.org/standards/
 https://www.iana.org/domains/reserved
 https://www.ietf.org/
 
-# Science and health
+# Science
 https://science.nasa.gov/solar-system/
 https://www.usgs.gov/
 https://www.noaa.gov/
 https://home.cern/science
 https://www.esa.int/
-https://www.cdc.gov/
-https://www.nih.gov/health-information
-https://medlineplus.gov/
+
+# Health (topics of MedlinePlus are imported, see articles.py)
+https://www.cdc.gov/health-topics.html
 https://www.who.int/health-topics
+https://www.nhs.uk/conditions/
+https://www.nhs.uk/medicines/
+https://my.clevelandclinic.org/health/diseases
+https://www.healthline.com/
+https://www.webmd.com/a-to-z-guides/health-topics
+https://www.medicalnewstoday.com/
+https://www.niddk.nih.gov/health-information
+https://www.nhlbi.nih.gov/health
+https://www.nimh.nih.gov/health/topics
+https://www.cancer.gov/types
+https://www.nemours.org/kidshealth/parents.html
+https://www.betterhealth.vic.gov.au/
+https://www.healthdirect.gov.au/health-topics
+https://familydoctor.org/
+
+# Recipes (those of Wikibooks are imported, see articles.py)
+https://www.bbcgoodfood.com/recipes
+https://www.indianhealthyrecipes.com/recipes/
+https://hebbarskitchen.com/
+https://www.vegrecipesofindia.com/recipes/
+https://www.recipetineats.com/recipes/
+https://www.budgetbytes.com/recipes/
+https://sallysbakingaddiction.com/recipe-index/
+https://www.loveandlemons.com/recipes/
+https://minimalistbaker.com/recipe-index/
+https://www.kingarthurbaking.com/recipes
+https://www.themealdb.com/
+https://www.sanjeevkapoor.com/
+https://www.tarladalal.com/
+https://smittenkitchen.com/recipes/
+
+# Shopping: shops that let crawlers in, and reviews
+https://www.flipkart.com/
+https://www.target.com/
+https://www.bestbuy.com/
+https://www.ikea.com/in/en/
+https://www.apple.com/shop/buy-iphone
+https://www.samsung.com/in/smartphones/
+https://www.oneplus.in/
+https://www.decathlon.in/
+https://www.nike.in/
+https://www.dell.com/en-in/shop
+https://www.lego.com/en-us/themes
+https://www.gsmarena.com/
+https://www.rtings.com/
+https://www.consumerreports.org/
+https://www.techradar.com/best
+https://www.tomsguide.com/best-picks
+https://www.ifixit.com/Guide
 
 # World, law and rights
 https://www.un.org/en/about-us

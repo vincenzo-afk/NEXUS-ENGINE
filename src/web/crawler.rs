@@ -79,6 +79,13 @@ pub struct CrawlReport {
     pub queue_remaining: usize,
 }
 
+/// Whether a page in the language `declared` ("en-GB") is among `wanted`.
+fn language_wanted(declared: Option<&str>, wanted: &[String]) -> bool {
+    let Some(declared) = declared.map(str::trim).filter(|declared| !declared.is_empty()) else { return true };
+    let language = declared.split(['-', '_']).next().unwrap_or_default();
+    wanted.is_empty() || wanted.iter().any(|wanted| wanted.eq_ignore_ascii_case(language))
+}
+
 /// Orchestrates a crawl: fetching, extracting, deduplicating, and
 /// indexing pages, following links breadth-first (bounded by priority)
 /// within the configured page/depth budget.
@@ -167,7 +174,13 @@ impl WebCrawler {
             );
         }
 
+        let started = std::time::Instant::now();
+        let time_limit = Duration::from_secs(self.config.max_minutes * 60);
         while report.pages_fetched < self.config.max_pages {
+            if !time_limit.is_zero() && started.elapsed() >= time_limit {
+                info!("stopping after {} minutes", self.config.max_minutes);
+                break;
+            }
             let Some(entry) = queue.pop_ready() else {
                 // Every site left is resting between requests. Wait for the
                 // first, unless it asked for so long that the rest is better
@@ -286,6 +299,10 @@ impl WebCrawler {
                 match format {
                     DocumentFormat::Html => {
                         let extracted = html::extract(&response.body);
+                        if !language_wanted(extracted.lang.as_deref(), &self.config.languages) {
+                            debug!("{}: skipped, its language is {:?}", entry.url, extracted.lang);
+                            continue;
+                        }
                         let spam_verdict =
                             crate::classify::spam::SpamClassifier::classify(&extracted, &entry.domain);
                         let policy_verdict =
@@ -787,4 +804,18 @@ fn extract_image_bytes_via_temp_file(bytes: &[u8]) -> String {
     let text = crate::extract::image_ocr::extract_image_text(&path).text;
     std::fs::remove_file(&path).ok();
     text
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::language_wanted;
+
+    #[test]
+    fn only_wanted_languages_are_kept() {
+        let english = ["en".to_string()];
+        for (declared, wanted) in [(Some("en-GB"), true), (Some("EN"), true), (Some("nl-nl"), false), (Some(""), true), (None, true)] {
+            assert_eq!(language_wanted(declared, &english), wanted, "{declared:?}");
+        }
+        assert!(language_wanted(Some("nl"), &[]));
+    }
 }

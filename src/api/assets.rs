@@ -39,8 +39,9 @@ static ASSETS: [Asset; 10] = [
 ];
 
 /// Only the interface's own scripts and styles may run, and the page may
-/// only talk to this server.
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; \
+/// only talk to this server. Found pictures are shown from where they are.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+     img-src 'self' data: https://upload.wikimedia.org https://thumb.wikimedia.org; \
      object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// Finds the asset for a request path. The lookup is an exact match against

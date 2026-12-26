@@ -1,5 +1,17 @@
 [
   {
+    "version": "0.6.0",
+    "date": "2026-12-26",
+    "changes": [
+      "News: today's headlines and a search through the feeds of more than 25 publishers.",
+      "Images: pictures you may use freely, with their author and licence.",
+      "Recipes, Health and Shopping have their own tabs, with dozens of new sites and thousands of new pages.",
+      "Ask for \"weather in Chennai\", \"100 usd to inr\", \"time in Tokyo\" or \"define serendipity\" and the answer is on top.",
+      "Fresh stories about what you searched for appear among the web results.",
+      "AI agents can read the news and search by topic."
+    ]
+  },
+  {
     "version": "0.5.1",
     "date": "2026-12-26",
     "changes": [

@@ -19,6 +19,10 @@ pub struct FeedItem {
     pub url: String,
     /// The item's/entry's title, if present.
     pub title: String,
+    /// The item's/entry's description, possibly HTML; empty if there is none.
+    pub summary: String,
+    /// When the item was published, in UNIX seconds.
+    pub published: Option<i64>,
 }
 
 /// The result of parsing a feed document.
@@ -40,6 +44,14 @@ enum Scope {
     Item,
 }
 
+/// The parts of an item that are collected as text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    Title,
+    Summary,
+    Date,
+}
+
 /// Parses `xml` as either an RSS 2.0 or Atom feed, auto-detecting which
 /// based on the elements actually present (`<item>` for RSS, `<entry>`
 /// for Atom) rather than requiring a specific root tag, since some feeds
@@ -51,7 +63,7 @@ pub fn parse(xml: &str) -> ParsedFeed {
 
     let mut items = Vec::new();
     let mut scope = Scope::Root;
-    let mut in_title = false;
+    let mut part: Option<Part> = None;
     // RSS's <link> is a bare element whose *text content* is the URL
     // (`<link>https://...</link>`); Atom's is a self-closing element with
     // an `href` attribute (`<link href="..."/>`). This flag is set when
@@ -61,6 +73,8 @@ pub fn parse(xml: &str) -> ParsedFeed {
     let mut awaiting_rss_link_text = false;
     let mut current_url: Option<String> = None;
     let mut current_title = String::new();
+    let mut current_summary = String::new();
+    let mut current_date = String::new();
     let mut buf = Vec::new();
 
     loop {
@@ -72,8 +86,16 @@ pub fn parse(xml: &str) -> ParsedFeed {
                         scope = Scope::Item;
                         current_url = None;
                         current_title.clear();
+                        current_summary.clear();
+                        current_date.clear();
                     }
-                    "title" if scope == Scope::Item => in_title = true,
+                    // <media:title> and the like describe a picture.
+                    _ if e.name().as_ref().starts_with(b"media:") => {}
+                    "title" if scope == Scope::Item => part = Some(Part::Title),
+                    "description" | "summary" if scope == Scope::Item => part = Some(Part::Summary),
+                    "pubdate" | "published" | "date" | "updated" if scope == Scope::Item && current_date.is_empty() => {
+                        part = Some(Part::Date)
+                    }
                     "link" if scope == Scope::Item => {
                         if let Some(href) = atom_style_href(&e) {
                             if current_url.is_none() {
@@ -101,30 +123,39 @@ pub fn parse(xml: &str) -> ParsedFeed {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
-                if in_title {
-                    if let Ok(text) = t.unescape() {
-                        current_title.push_str(text.trim());
+            Ok(event @ (Event::Text(_) | Event::CData(_))) => {
+                let text = match &event {
+                    // HTML's entities, such as &nbsp;, are not known to XML;
+                    // the text is then taken as it is.
+                    Event::Text(t) => {
+                        t.unescape().map_or_else(|_| String::from_utf8_lossy(t).into_owned(), |text| text.into_owned())
                     }
-                } else if awaiting_rss_link_text && current_url.is_none() {
-                    if let Ok(text) = t.unescape() {
-                        let url = text.trim().to_string();
-                        if !url.is_empty() {
-                            current_url = Some(url);
-                        }
+                    Event::CData(t) => String::from_utf8_lossy(t).into_owned(),
+                    _ => unreachable!("only text events get here"),
+                };
+                let text = text.trim();
+                match part {
+                    Some(Part::Title) => current_title.push_str(text),
+                    Some(Part::Summary) => current_summary.push_str(text),
+                    Some(Part::Date) => current_date.push_str(text),
+                    None if awaiting_rss_link_text && current_url.is_none() && !text.is_empty() => {
+                        current_url = Some(text.to_string());
                     }
+                    None => {}
                 }
             }
             Ok(Event::End(e)) => {
                 let name = local_name(&e.name().as_ref().to_vec());
                 match name.as_str() {
-                    "title" => in_title = false,
+                    "title" | "description" | "summary" | "pubdate" | "published" | "date" | "updated" => part = None,
                     "link" => awaiting_rss_link_text = false,
                     "item" | "entry" => {
                         if let Some(url) = current_url.take() {
                             items.push(FeedItem {
                                 url,
                                 title: current_title.clone(),
+                                summary: current_summary.clone(),
+                                published: parse_date(&current_date),
                             });
                         }
                         scope = Scope::Root;
@@ -142,6 +173,17 @@ pub fn parse(xml: &str) -> ParsedFeed {
     }
 
     ParsedFeed { items }
+}
+
+/// Reads the dates of RSS ("Mon, 01 Jan 2024 00:00:00 GMT") and Atom
+/// ("2024-01-01T00:00:00Z").
+fn parse_date(text: &str) -> Option<i64> {
+    // Not among the zone names of the standard, but common.
+    let text = text.trim().replace(" IST", " +0530");
+    chrono::DateTime::parse_from_rfc2822(&text)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(&text))
+        .ok()
+        .map(|date| date.timestamp())
 }
 
 /// Extracts `href` from an Atom-style `<link href="..." rel="...">`
@@ -225,6 +267,20 @@ mod tests {
         assert_eq!(feed.items[0].url, "https://example.com/posts/atom-one");
         // No rel attribute defaults to "alternate" per the Atom spec.
         assert_eq!(feed.items[1].url, "https://example.com/posts/atom-two");
+    }
+
+    #[test]
+    fn reads_summaries_dates_and_cdata() {
+        let feed = parse(
+            r#"<rss xmlns:media="m"><channel><item><title><![CDATA[Rain & wind]]></title><link>https://a.example/1</link>
+            <description>&lt;b&gt;Wet&lt;/b&gt;</description><media:title>A picture</media:title>
+            <media:description>Of a cloud</media:description><pubDate>Mon, 01 Jan 2024 05:30:00 IST</pubDate></item></channel></rss>"#,
+        );
+        let item = &feed.items[0];
+        assert_eq!((item.title.as_str(), item.summary.as_str()), ("Rain & wind", "<b>Wet</b>"));
+        assert_eq!(item.published, Some(1_704_067_200));
+        assert_eq!(parse_date("2024-01-01T00:00:00Z"), Some(1_704_067_200));
+        assert_eq!(parse_date("yesterday"), None);
     }
 
     #[test]

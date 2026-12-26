@@ -1,25 +1,34 @@
 #!/usr/bin/env python3
 """Turns Wikimedia's search dumps into import files for `nexus import`.
 
-    articles.py list                       names of the English dump's files
+    articles.py list [index]               names of a dump's files, by default
+                                           those of the English Wikipedia
     ... | articles.py pick <count>         the most read articles of one dump
                                            file (JSON on standard input)
     articles.py merge <count> <files...>   writes articles.jsonl and sites.jsonl
+    ... | articles.py cookbook             the recipes in the Wikibooks dump
+    articles.py health                     health topics from MedlinePlus
     articles.py select <count> <own sites> <folder>
-                                           what to import of those two files
+                                           what to import: the files above,
+                                           with cookbook.jsonl and health.jsonl
 
 The article texts are from Wikipedia (CC BY-SA 4.0); official websites and
-their descriptions are from Wikidata (CC0).
+their descriptions are from Wikidata (CC0). Recipes are from the Wikibooks
+Cookbook (CC BY-SA 4.0), health topics from MedlinePlus (public domain, courtesy
+of the National Library of Medicine).
 """
 import csv
 import heapq
+import html
 import io
+import itertools
 import json
 import re
 import sys
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree
 
 AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"}
 DUMPS = "https://dumps.wikimedia.org/other/cirrus_search_index/"
@@ -41,10 +50,10 @@ def fetch(url, data=None, accept="*/*"):
     raise SystemExit(f"cannot fetch {url[:120]}")
 
 
-def list_files():
+def list_files(index):
     # The newest dump may still be being written; `_SUCCESS` marks a whole one.
     for date in sorted(re.findall(r'href="(\d{8})/"', fetch(DUMPS)), reverse=True):
-        folder = f"{DUMPS}{date}/index_name%3Denwiki_content/"
+        folder = f"{DUMPS}{date}/index_name%3D{index}/"
         try:
             page = fetch(folder)
         except SystemExit:
@@ -114,6 +123,40 @@ def pick(count):
         raise SystemExit("no articles in the input")
     for _, _, found in best:
         print(json.dumps(found, ensure_ascii=False))
+
+
+def cookbook():
+    navigation = re.compile(r"^Cookbook \| .*?Disambiguation Pages \|( (Recipes|Ingredients|Equipment|Techniques))?")
+    for line in sys.stdin.buffer:
+        if line.startswith(b'{"index"') or not re.search(rb'"namespace": ?102\b', line):
+            continue
+        page = json.loads(line)
+        text = navigation.sub("", " ".join((page.get("text") or "").split())).strip(" |")
+        if page["namespace"] != 102 or len(text) < 200 or "/" in page["title"]:
+            continue
+        name = page["title"].removeprefix("Cookbook:")
+        print(json.dumps({
+            "url": "https://en.wikibooks.org/wiki/Cookbook:" + urllib.parse.quote(name.replace(" ", "_"), safe="_(),:!'*"),
+            "title": f"{name} - Wikibooks Cookbook",
+            "text": shorten(text, 4000),
+            "aliases": [r["title"].removeprefix("Cookbook:") for r in (page.get("redirect") or [])][:10],
+            "updated": int(time.mktime(time.strptime(page["timestamp"], "%Y-%m-%dT%H:%M:%SZ"))),
+        }, ensure_ascii=False))
+
+
+def health():
+    names = re.findall(r"https://medlineplus\.gov/xml/mplus_topics_[\d-]+\.xml", fetch("https://medlineplus.gov/xml.html"))
+    for topic in xml.etree.ElementTree.fromstring(fetch(max(names)).encode()).iter("health-topic"):
+        if topic.get("language") != "English":
+            continue
+        summary = re.sub(r"</(p|li|h\d)>", "\\g<0> ", topic.findtext("full-summary") or "")
+        print(json.dumps({
+            "url": topic.get("url"),
+            "title": f"{topic.get('title')} - MedlinePlus",
+            "text": shorten(" ".join(html.unescape(re.sub(r"<[^>]+>", "", summary)).split()), 4000),
+            "aliases": sorted({e.text for tag in ("also-called", "see-reference") for e in topic.iter(tag) if e.text})[:20],
+            "updated": int(time.time()),
+        }, ensure_ascii=False))
 
 
 def official_sites(items):
@@ -204,6 +247,13 @@ def select(count, own_sites, folder):
                 site["weight"] = 0
             site["text"] = site["text"].replace(".. Official website", ". Official website")
             print(json.dumps(site, ensure_ascii=False))
+    # As sought after as the article in the middle of those that follow.
+    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
+        middle = json.loads(next(itertools.islice(lines, count // 2, None)))["weight"]
+    for name in ("cookbook", "health"):
+        with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
+            for line in lines:
+                print(json.dumps({**json.loads(line), "weight": middle}, ensure_ascii=False))
     with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
         for line in lines:
             found = json.loads(line)
@@ -219,7 +269,13 @@ def select(count, own_sites, folder):
 if __name__ == "__main__":
     command, arguments = sys.argv[1], sys.argv[2:]
     if command == "list":
-        list_files()
+        list_files(*arguments or ["enwiki_content"])
+    elif command == "cookbook":
+        sys.stdout.reconfigure(encoding="utf-8")
+        cookbook()
+    elif command == "health":
+        sys.stdout.reconfigure(encoding="utf-8")
+        health()
     elif command == "pick":
         sys.stdout.reconfigure(encoding="utf-8")
         pick(int(arguments[0]))
