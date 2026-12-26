@@ -17,8 +17,9 @@ get a preview address.
 
 The server keeps nothing between requests, so the index is part of the image. It
 is built separately, because a crawl takes much longer than a deployment should:
-the workflow runs when a file in `hosted/` changes, or when started by hand from
-the Actions tab, and the next deployment uses its result. If a crawl or a
+the workflow runs every Monday, when a file in `hosted/` changes, or when started
+by hand from the Actions tab. It then commits `hosted/index-date.txt`, which
+deploys the site with the new index. If a crawl or a
 deployment fails, the site stays as it was.
 
 ## Public mode

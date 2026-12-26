@@ -186,11 +186,14 @@ impl Autocomplete {
             .iter()
             .filter(|(term, _)| term.chars().all(char::is_alphabetic))
             .filter_map(|(term, frequency)| {
-                // People rarely get the first letter wrong.
-                let other_start = term.chars().next() != first;
-                Some(((matcher.distance(term)?, other_start, std::cmp::Reverse(*frequency)), &**term))
+                // A word ten times as common is worth one more change:
+                // "langauge" means "language", not the French "langage".
+                // People also rarely get the first letter wrong.
+                let mut changes = matcher.distance(term)? as i32;
+                changes += i32::from(term.chars().next() != first);
+                Some((10f64.powi(changes) / (*frequency).max(1) as f64, &**term))
             })
-            .min()
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
             .map(|(_, term)| term)
     }
 }
@@ -202,7 +205,7 @@ mod tests {
     #[test]
     fn corrects_only_unknown_plain_words() {
         let words = Autocomplete {
-            terms: [("language", 9), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
+            terms: [("langage", 1), ("language", 90), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
                 .map(|(term, frequency)| (term.into(), frequency))
                 .into(),
         };

@@ -52,6 +52,10 @@ pub fn generate_from_content(content: &str, terms: &HashSet<String>) -> Snippet 
         .map(String::as_str)
         .filter(|term| !text::is_unindexable(term))
         .collect();
+    // "who invented it" is not about the word "who".
+    if words.iter().any(|word| !text::is_question_word(word)) {
+        words.retain(|word| !text::is_question_word(word));
+    }
     words.sort_unstable();
     // "vaccines" is found as "vaccine" too, and highlighted the same way.
     let wanted: Vec<(String, usize)> = words
@@ -100,7 +104,7 @@ pub fn generate_from_content(content: &str, terms: &HashSet<String>) -> Snippet 
     let end = word_end(&content, clamp_to_char_boundary(&content, end, true));
 
     Snippet {
-        text: highlight_window(&content, start..end, &matches),
+        text: highlight_window(&content, start..end, &matches, sentences.iter().any(|s| s.start == start)),
         total_matches: matches.len(),
     }
 }
@@ -230,9 +234,14 @@ fn word_end(s: &str, offset: usize) -> usize {
 
 /// Copies `range` of `content`, wrapping each match in `**...**` markers and
 /// marking the ends that were cut off.
-fn highlight_window(content: &str, range: std::ops::Range<usize>, matches: &[TermMatch]) -> String {
+fn highlight_window(
+    content: &str,
+    range: std::ops::Range<usize>,
+    matches: &[TermMatch],
+    starts_sentence: bool,
+) -> String {
     let mut result = String::with_capacity(range.len() + 16);
-    if range.start > 0 {
+    if range.start > 0 && !starts_sentence {
         result.push_str("...");
     }
     let mut cursor = range.start;
@@ -306,7 +315,7 @@ mod tests {
         let page = "Contents \n Vaccine history \n A vaccine is a preparation that provides immunity to a disease. \n More";
         let terms = HashSet::from(["vaccines".to_string()]);
         let text = generate_from_content(page, &terms).text;
-        assert!(text.starts_with("...A **vaccine** is a preparation"), "{text}");
+        assert!(text.starts_with("A **vaccine** is a preparation"), "{text}");
         assert_eq!(opening(page), None);
     }
 

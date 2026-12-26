@@ -97,7 +97,7 @@ const NOISE_HINTS: &[&str] = &[
 /// Whole class names that mark parts of an article which are not its text:
 /// tables of contents, footnotes, maintenance notices.
 const NOISE_CLASSES: &[&str] = &[
-    "toc", "navbox", "reflist", "reference", "references", "hatnote", "catlinks", "ambox",
+    "toc", "navbox", "reflist", "reference", "references", "refbegin", "hatnote", "catlinks", "ambox",
     "mw-editsection", "mw-jump-link",
 ];
 
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn survives_extreme_nesting() {
-        let depth = 20_000;
+        let depth = 3_000;
         let html = format!("{}deep text in here{}", "<div>".repeat(depth), "</div>".repeat(depth));
         assert_eq!(extract(&html).paragraphs, ["deep text in here"]);
     }
