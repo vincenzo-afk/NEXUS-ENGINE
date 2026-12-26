@@ -1,6 +1,7 @@
 name: Web index
 
-# Crawls the pages the hosted site searches. On main the result is published as
+# Crawls the listed sites and adds the "articles" release (see articles.yml):
+# together the pages the hosted site searches. On main the result is published as
 # the "web-index" release, which the next deployment picks up; on a pull
 # request it is only built and kept as an artifact. Every Monday it runs again
 # and redeploys the site, so that results stay current.
@@ -34,10 +35,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked --bin nexus
-      - name: Crawl
+      - name: Crawl and import
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           sudo install -d -o "$USER" /data
-          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data
+          gh release download articles --pattern articles.tar.gz
+          mkdir import && tar -xzf articles.tar.gz -C import
+          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 150000
           tar -czf web-index.tar.gz -C /data index.nxi pages
           ls -l web-index.tar.gz
       - name: Keep the result

@@ -12,6 +12,7 @@
 //! balancer rather than scaling this process directly (see the
 //! `distributed search` architecture note in the project README).
 
+pub mod agents;
 pub mod assets;
 pub mod opensearch;
 pub mod rate_limit;
@@ -447,6 +448,8 @@ pub struct ServeOptions {
     /// visitor's address. Only safe if every request comes through a proxy
     /// that sets it, which is why it has to be asked for.
     pub client_ip_header: Option<String>,
+    /// Issues API keys; without it nobody can create one.
+    pub key_signer: Option<agents::KeySigner>,
 }
 
 impl ServeOptions {
@@ -734,6 +737,24 @@ fn handle_request(
         return;
     }
 
+    if agents::handles(path) {
+        let client = rate_limit_client_key(
+            request.remote_addr(),
+            options.client_ip_header.as_deref().and_then(|name| header_value(&request, name)),
+        );
+        let service = agents::Service {
+            index,
+            content_cache,
+            ranking,
+            config,
+            personalization_cache,
+            rate_limiter,
+            options,
+        };
+        let (path, query) = (path.to_string(), query.to_string());
+        return service.respond(request, &path, &query, &client);
+    }
+
     if !matches!(request.method(), Method::Get | Method::Head) {
         let body = serde_json::to_string(&ApiError {
             error: "only GET is supported".to_string(),
@@ -793,6 +814,7 @@ fn handle_request(
                 // switch into Tor mode. `nexus tor --check` does the full
                 // live check when you actually want it.
                 "tor_configured": config.tor.enabled && !options.public,
+                "api_keys": options.key_signer.is_some() && !config.security.api_require_auth,
                 "ai_configured": config.ai.enabled && !config.ai.api_key.is_empty(),
             })
             .to_string();
@@ -1964,7 +1986,7 @@ mod tests {
 
     #[test]
     fn public_servers_hide_local_files_and_machine_access() {
-        let public = ServeOptions { public: true, client_ip_header: None };
+        let public = ServeOptions { public: true, ..Default::default() };
         let private = ServeOptions::default();
         for path in ["/open", "/metrics", "/view/C%3A%5Cnotes.txt"] {
             assert!(public.hides(path) && !private.hides(path), "{path}");

@@ -104,7 +104,9 @@ impl Index {
         self.inverted.finish_document(document.metadata.token_count);
         self.duplicates
             .insert(doc_id, document.content_hash, document.simhash);
-        self.vectors.set(doc_id, document.vector);
+        if !document.vector.0.is_empty() {
+            self.vectors.set(doc_id, document.vector);
+        }
         if !document.chunks.is_empty() {
             self.chunk_vectors.set(doc_id, document.chunks);
         }

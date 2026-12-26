@@ -2,6 +2,7 @@
   'use strict';
 
   const PAGE_SIZE = 10;
+  const MAX_PAGES = 1000; // the server's limit
   const HISTORY_KEY = 'nexus_search_history';
   const SAVED_KEY = 'nexus_saved_searches';
   const SITES_KEY = 'nexus_sites';
@@ -13,12 +14,6 @@
     { name: 'Standards', sites: 'rfc-editor.org, ietf.org, w3.org, iana.org, unicode.org' },
   ];
   const MODES = { web: 'Search the web', local: 'Search your files', tor: 'Search onion pages' };
-  const ELSEWHERE = [
-    ['DuckDuckGo', 'https://duckduckgo.com/?q='],
-    ['Brave', 'https://search.brave.com/search?q='],
-    ['Bing', 'https://www.bing.com/search?q='],
-    ['Google', 'https://www.google.com/search?q='],
-  ];
 
   const $ = (id) => document.getElementById(id);
   const input = $('search-input');
@@ -152,6 +147,7 @@
   function loadHealth() {
     return fetch('/health').then((res) => res.json()).then((health) => {
       state.health = health;
+      $('api-open').hidden = !(state.health && state.health.api_keys);
       const files = health.documents - health.web_pages;
       tabs.querySelector('[data-mode="local"]').hidden = files <= 0 && state.mode !== 'local';
       tabs.querySelector('[data-mode="tor"]').hidden = !health.tor_configured && state.mode !== 'tor';
@@ -179,7 +175,7 @@
     }
     const url = '/search?' + params;
 
-    // "!g cats" goes to another site. The server knows the full list; it
+    // "!w cats" goes to another site. The server knows the full list; it
     // answers with a redirect, which only a real navigation can follow.
     if (/(^|\s)!\w+/.test(query)) {
       location.href = url;
@@ -416,6 +412,52 @@
     }).catch(() => {});
   }
 
+  /* ---------- API keys ---------- */
+  function showApi() {
+    fillApi('YOUR_KEY');
+    $('api-created').hidden = $('api-error').hidden = true;
+    $('api').hidden = false;
+    $('api-create').focus();
+  }
+
+  function fillApi(key) {
+    const call = (path) => 'curl -H "Authorization: Bearer ' + key + '" "' + location.origin + path + '"';
+    $('api-key').textContent = key;
+    $('api-search').textContent = call('/api/v1/search?q=solar+eclipse');
+    $('api-page').textContent = call('/api/v1/page?url=https://en.wikipedia.org/wiki/Solar_eclipse');
+    $('api-mcp').textContent = location.origin + '/mcp';
+  }
+
+  function createApiKey() {
+    $('api-create').disabled = true;
+    $('api-error').hidden = true;
+    fetch('/api/keys', { method: 'POST' })
+      .then((res) => res.json().then((data) => { if (!res.ok) throw new Error(data.error); return data; }))
+      .then((data) => {
+        fillApi(data.key);
+        $('api-created').hidden = false;
+      })
+      .catch((error) => {
+        $('api-error').textContent = 'No key was created: ' + error.message;
+        $('api-error').hidden = false;
+      })
+      .finally(() => { $('api-create').disabled = false; });
+  }
+
+  function copy(element, button) {
+    const done = (label) => {
+      button.textContent = label;
+      setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+    };
+    const select = () => {
+      getSelection().selectAllChildren(element);
+      done('Selected');
+    };
+    // Browsers only offer the clipboard to pages from HTTPS or localhost.
+    if (!navigator.clipboard) return select();
+    navigator.clipboard.writeText(element.textContent).then(() => done('Copied'), select);
+  }
+
   function renderResult(result, index) {
     const item = make('article', 'result');
     item.setAttribute('role', 'listitem');
@@ -504,7 +546,7 @@
 
   function renderPages() {
     const nav = $('pagination');
-    const last = Math.ceil(state.total / PAGE_SIZE);
+    const last = Math.min(Math.ceil(state.total / PAGE_SIZE), MAX_PAGES);
     nav.replaceChildren();
     nav.hidden = last <= 1;
     if (last <= 1) return;
@@ -519,9 +561,11 @@
       });
       nav.append(button);
     };
+    if (state.page > 3) add('«', 1, 'First page');
     if (state.page > 1) add('‹', state.page - 1, 'Previous page');
-    const first = Math.max(1, Math.min(state.page - 2, last - 4));
-    for (let page = first; page <= Math.min(last, first + 4); page++) add(String(page), page);
+    const shown = innerWidth < 600 ? 5 : 10;
+    const first = Math.max(1, Math.min(state.page - Math.floor(shown / 2), last - shown + 1));
+    for (let page = first; page <= Math.min(last, first + shown - 1); page++) add(String(page), page);
     if (state.page < last) add('›', state.page + 1, 'Next page');
   }
 
@@ -534,13 +578,6 @@
       : 'Check the spelling, use fewer words, or clear the filters.';
     $('empty-command').hidden = !noWebPages;
     $('empty-command').textContent = 'nexus crawl https://example.com --max-pages 100';
-    $('elsewhere').hidden = state.mode !== 'web';
-    $('elsewhere-links').replaceChildren(...ELSEWHERE.map(([name, url]) => {
-      const link = make('a', '', name);
-      link.href = url + encodeURIComponent(state.query);
-      link.rel = 'noopener noreferrer';
-      return link;
-    }));
   }
 
   function openResult(index, newTab) {
@@ -782,7 +819,7 @@
       toggleShortcuts(true);
     } else if (event.key === 'Escape') {
       toggleShortcuts(false);
-      for (const id of ['onion-confirm-modal', 'whats-new', 'my-sites']) $(id).hidden = true;
+      for (const id of ['onion-confirm-modal', 'whats-new', 'my-sites', 'api']) $(id).hidden = true;
       closeMenus();
     }
   });
@@ -862,6 +899,12 @@
     search();
   });
   $('ai-ask').addEventListener('click', askAi);
+  $('api-open').addEventListener('click', showApi);
+  $('api-create').addEventListener('click', createApiKey);
+  $('api-close').addEventListener('click', () => { $('api').hidden = true; });
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    button.addEventListener('click', () => copy($(button.dataset.copy), button));
+  }
   $('whats-new-open').addEventListener('click', showWhatsNew);
   $('whats-new-close').addEventListener('click', () => { $('whats-new').hidden = true; });
   $('update-action').addEventListener('click', () => { $('update-bar').hidden = true; updateAction(); });

@@ -151,6 +151,14 @@ pub enum Commands {
         interval: u64,
     },
 
+    /// Add pages from a file with one JSON object per line: `url`, `title`,
+    /// `text`, and optionally `aliases`, `weight` and `updated`. Nothing is
+    /// fetched, and pages already indexed are kept.
+    Import {
+        /// The file, or `-` for standard input.
+        file: PathBuf,
+    },
+
     /// Recompute PageRank scores over the crawled link graph.
     Pagerank,
 

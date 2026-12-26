@@ -333,6 +333,9 @@ fn search_with_personalization(
         if config.partial_matches { evaluator.evaluate_loosely(query) } else { evaluator.evaluate(query) };
 
     let mut ranked = rank(index, query, config, &evaluator, &matches, clicks, mode, ctx, now_unix);
+    if ranked.iter().any(|result| result.web.is_some()) {
+        favour_other_names(&mut ranked, &evaluator);
+    }
     if let Some(order) = evaluator.word_order(query) {
         favour_word_order(&mut ranked, &order);
     }
@@ -390,6 +393,61 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
         result.explanation.final_score *= boost;
     }
 }
+
+/// Raises pages known by exactly what was searched for under another name:
+/// "ipl" is the Indian Premier League. Imported pages list such names in
+/// their description, one per line.
+fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
+    const LOOK_AT: usize = 400;
+    const BOOST: f32 = 3.0;
+    if ranked.len() > LOOK_AT {
+        ranked.select_nth_unstable_by(LOOK_AT, best_first);
+    }
+    let terms = || evaluator.terms.iter().map(|term| term.forms.as_slice());
+    for result in ranked.iter_mut().take(LOOK_AT) {
+        let Some(web) = result.web.filter(|_| !result.title_is_query && result.missing.is_empty()) else { continue };
+        if web.meta_description.lines().any(|name| title_is_query(&name.to_lowercase(), terms())) {
+            result.title_is_query = true;
+            result.explanation.filename_boost *= BOOST;
+            result.explanation.final_score *= BOOST;
+        }
+    }
+}
+
+/// The plain words of a query written as one, the way site names are:
+/// "chat gpt" is chatgpt.com, and "claude.ai" is what it says.
+fn as_site_name(query: &QueryNode) -> Option<String> {
+    fn collect(node: &QueryNode, name: &mut String) -> bool {
+        match node {
+            QueryNode::Term(word) => name.push_str(word),
+            QueryNode::Phrase(words) => words.iter().for_each(|word| name.push_str(word)),
+            QueryNode::And(children) => return children.iter().all(|child| collect(child, name)),
+            QueryNode::Or(_) | QueryNode::Prefix(_) | QueryNode::Wildcard(_) | QueryNode::Fuzzy { .. } => return false,
+            _ => {}
+        }
+        true
+    }
+    let mut name = String::new();
+    let only_words = collect(query, &mut name);
+    name.retain(char::is_alphanumeric);
+    (only_words && name.len() > 1).then_some(name)
+}
+
+/// Whether `page` is the home page of the site called `name`.
+fn is_home_of(page: &WebPageMeta, name: &str) -> bool {
+    let site = crate::webdoc::site_of(&page.domain);
+    let is_named = |domain: &str| {
+        let letters = domain.chars().filter(|c| c.is_alphanumeric());
+        letters.eq(name.chars())
+    };
+    let rest = page.url.split_once("://").map_or("", |(_, rest)| rest);
+    let is_home = rest.find('/').map_or(true, |slash| slash + 1 == rest.len());
+    is_home
+        && (is_named(site.split('.').next().unwrap_or_default()) || is_named(site) || is_named(&page.domain))
+}
+
+/// Someone who types the name of a site wants the site.
+const HOME_PAGE_BOOST: f32 = 3.0;
 
 /// Whether a lowercase page title consists of exactly the query's words, not
 /// counting a site name after a separator ("language - wikipedia") or a
@@ -555,6 +613,7 @@ fn rank<'a>(
         None => scorer.term_weight(1),
     };
     let total_weight: f32 = evaluator.optional.iter().map(optional_weight).sum();
+    let site_name = as_site_name(query);
     let wants_boilerplate = evaluator.terms.iter().any(|t| t.forms.iter().any(|f| BOILERPLATE.contains(f)));
     let query_vector = if config.vector_weight > 0.0 {
         crate::vector::query_vector(index, &crate::query::collect_terms(query))
@@ -631,6 +690,10 @@ fn rank<'a>(
         }
         if web.is_some() && !wants_boilerplate && is_boilerplate(path) {
             explanation.final_score *= BOILERPLATE_FACTOR;
+        }
+        if web.is_some_and(|web| site_name.as_ref().is_some_and(|name| is_home_of(web, name))) {
+            explanation.url_match_boost *= HOME_PAGE_BOOST;
+            explanation.final_score *= HOME_PAGE_BOOST;
         }
         if mode == SearchMode::Both && web.is_none() {
             explanation.final_score *= config.local_boost;
@@ -994,6 +1057,25 @@ mod tests {
         assert_eq!(find(&config, &ast), [bell, ("Telephone".to_string(), vec!["invented".to_string()])]);
         let filtered = crate::query::parse("invented telephone site:c.org").unwrap();
         assert!(find(&config, &filtered).is_empty());
+    }
+
+    #[test]
+    fn home_pages_are_found_by_name() {
+        let page = |url: &str| {
+            let mut index = Index::new();
+            let id = index_web(&mut index, url, "Title", "text");
+            let mut page = index.web.get(id).unwrap().clone();
+            page.domain = url.split('/').nth(2).unwrap().trim_start_matches("www.").to_string();
+            page
+        };
+        let name = |query: &str| as_site_name(&crate::query::parse(query).unwrap());
+        assert!(is_home_of(&page("https://chatgpt.com/"), &name("Chat GPT").unwrap()));
+        assert!(is_home_of(&page("https://claude.ai"), &name("claude.ai").unwrap()));
+        assert!(is_home_of(&page("https://www.bbc.co.uk/"), &name("bbc").unwrap()));
+        assert!(is_home_of(&page("https://rust-lang.org/"), &name("rust lang").unwrap()));
+        assert!(!is_home_of(&page("https://chatgpt.com/pricing"), "chatgpt"));
+        assert!(!is_home_of(&page("https://example.com/"), "chatgpt"));
+        assert_eq!(name("chat*"), None);
     }
 
     #[test]

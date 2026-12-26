@@ -18,7 +18,10 @@ pub struct RateLimitConfig {
     pub websocket_connection_limit: usize,
     pub websocket_message_limit: u64,
     pub max_query_length: usize,
+    /// The highest `offset`: how far into the results one can page.
     pub max_pagination_depth: usize,
+    /// The highest `limit`: how many results one request may ask for.
+    pub max_page_size: usize,
     pub max_crawl_depth: u32,
     pub request_body_size_limit: u64,
     pub ban_duration_seconds: u64,
@@ -40,7 +43,8 @@ impl Default for RateLimitConfig {
             websocket_connection_limit: 100,
             websocket_message_limit: 1000,
             max_query_length: 256,
-            max_pagination_depth: 100,
+            max_pagination_depth: 10_000,
+            max_page_size: 100,
             max_crawl_depth: 5,
             request_body_size_limit: 1024 * 1024,
             ban_duration_seconds: 3600,
@@ -129,6 +133,19 @@ impl RateLimiter {
         bucket.consume(tokens)
     }
 
+    /// Like [`Self::consume`] for one request, with a limit of its own:
+    /// `burst` at once, then `refill` more every `seconds`.
+    pub fn consume_custom(&self, key: &str, burst: u64, refill: u64, seconds: u64) -> bool {
+        if !self.config.enabled {
+            return true;
+        }
+        let mut buckets = self.buckets.lock().expect("rate-limit lock poisoned");
+        let bucket = buckets
+            .entry(key.to_string())
+            .or_insert_with(|| TokenBucket::new(burst, refill, Duration::from_secs(seconds)));
+        bucket.consume(1)
+    }
+
     pub fn is_banned(&self, key: &str) -> bool {
         let banned = self.banned.lock().expect("banned lock poisoned");
         banned
@@ -190,10 +207,10 @@ impl RateLimiter {
         if limit == 0 {
             return Err("limit must be greater than 0".to_string());
         }
-        if limit > self.config.max_pagination_depth {
+        if limit > self.config.max_page_size {
             return Err(format!(
-                "limit {} exceeds maximum pagination depth of {}",
-                limit, self.config.max_pagination_depth
+                "limit {} exceeds maximum page size of {}",
+                limit, self.config.max_page_size
             ));
         }
         Ok(())
@@ -315,6 +332,7 @@ mod tests {
     fn validate_pagination_checks_bounds() {
         let config = RateLimitConfig {
             max_pagination_depth: 50,
+            max_page_size: 50,
             ..test_config()
         };
         let limiter = RateLimiter::new(config);

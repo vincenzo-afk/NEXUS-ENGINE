@@ -6,7 +6,11 @@
       "Search the way you talk: \"how do vaccines work\" finds the page about vaccines.",
       "Singular and plural find each other, so \"batteries\" also finds \"battery\". Use quotes for an exact word.",
       "A short summary on top when there is an article about exactly what you searched for.",
-      "Many more subjects: countries, cities, people, animals, health, food, sport, films and technology.",
+      "A far larger index: the most read English Wikipedia articles and thousands of official websites.",
+      "Type the name of a site, such as \"youtube\" or \"chatgpt\", and it comes first.",
+      "Page through up to 10,000 results per search instead of 100.",
+      "Create an API key and let your AI agents search with Nexus, over HTTP or MCP.",
+      "Suggestions now offer whole subjects, not only single words.",
       "When few pages have all your words, you also see pages with most of them, and which words they lack.",
       "Excerpts show real sentences instead of menus."
     ]

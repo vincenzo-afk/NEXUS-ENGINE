@@ -111,6 +111,7 @@ pub fn run(command: Commands, config_path: &Path) -> Result<()> {
             interval,
         ),
         Commands::Pagerank => cmd_pagerank(&config),
+        Commands::Import { file } => cmd_import(&config, &file),
         Commands::Click { query, rank, mode } => cmd_click(&config, &query, rank, &mode),
         Commands::Related { name, limit } => cmd_related(&config, &name, limit),
         Commands::TopEntities { limit } => cmd_top_entities(&config, limit),
@@ -119,7 +120,7 @@ pub fn run(command: Commands, config_path: &Path) -> Result<()> {
             cmd_search_encrypted(&index_path, &passphrase, &terms)
         }
         Commands::Serve { bind, public, client_ip_header } => {
-            cmd_serve(&config, &bind, crate::api::ServeOptions { public, client_ip_header })
+            cmd_serve(&config, &bind, crate::api::ServeOptions { public, client_ip_header, key_signer: None })
         }
         Commands::Ask { query, mode, rerank } => cmd_ask(&config, &query, &mode, rerank),
         Commands::ServeWs { bind } => cmd_serve_ws(&config, &bind),
@@ -1271,7 +1272,42 @@ fn format_unix(timestamp: i64) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn cmd_serve(config: &Config, bind: &str, options: crate::api::ServeOptions) -> Result<()> {
+fn cmd_import(config: &Config, file: &std::path::Path) -> Result<()> {
+    let mut index = load_index(config)?;
+    let content_cache = ContentCache::new(config.content_cache_dir.clone());
+    let started = Instant::now();
+    let added = if file == std::path::Path::new("-") {
+        crate::web::import::import(&mut index, &content_cache, std::io::stdin().lock())?
+    } else {
+        let reader = std::fs::File::open(file).map_err(|e| NexusError::io(file, e))?;
+        crate::web::import::import(&mut index, &content_cache, std::io::BufReader::new(reader))?
+    };
+    storage::save(&index, &config.index_path)?;
+    println!("added {added} page(s) in {:.1}s; {} in total", started.elapsed().as_secs_f64(), index.web.len());
+    Ok(())
+}
+
+fn cmd_serve(config: &Config, bind: &str, mut options: crate::api::ServeOptions) -> Result<()> {
+    use crate::api::agents::KeySigner;
+    // Hosted servers are often recreated from scratch, so their secret comes
+    // from outside; one that changed on its own would invalidate every key.
+    options.key_signer = match std::env::var("NEXUS_KEY_SECRET") {
+        Ok(secret) => {
+            let signer = KeySigner::new(secret.trim().as_bytes());
+            if signer.is_none() {
+                warn!("NEXUS_KEY_SECRET is shorter than 16 characters; API keys are off");
+            }
+            signer
+        }
+        Err(_) if options.public => None,
+        Err(_) => {
+            let path = config.index_path.with_file_name("api-key-secret");
+            KeySigner::from_file(&path).unwrap_or_else(|error| {
+                warn!("API keys are off: {}: {error}", path.display());
+                None
+            })
+        }
+    };
     info!("starting HTTP server on {}", bind);
     let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
     crate::api::serve(bind, config, rate_limiter, options)

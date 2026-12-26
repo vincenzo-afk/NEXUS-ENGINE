@@ -104,7 +104,13 @@ pub struct Autocomplete {
     /// Terms with their document frequency, sorted by term. All completions
     /// of a prefix are therefore one contiguous range.
     terms: Vec<(Box<str>, u32)>,
+    /// Page titles in lowercase with how sought after the page is, sorted by
+    /// title. Whole subjects are better suggestions than single words.
+    titles: Vec<(Box<str>, f32)>,
 }
+
+/// Longer titles are headlines, which nobody types.
+const LONGEST_TITLE: usize = 40;
 
 impl Autocomplete {
     /// Builds suggestions from every term that still occurs in a document.
@@ -129,7 +135,20 @@ impl Autocomplete {
                 (frequency > 0).then(|| (term.into(), frequency))
             })
             .collect();
-        Autocomplete { terms }
+        let mut titles: Vec<(Box<str>, f32)> = index
+            .web
+            .iter()
+            .filter(|(id, _)| include(*id))
+            .filter_map(|(_, page)| {
+                let ends = [" - ", " | ", " (", " — "];
+                let end = ends.iter().filter_map(|end| page.title.find(end)).min().unwrap_or(page.title.len());
+                let title = crate::text::normalize(page.title[..end].trim());
+                (!title.is_empty() && title.len() <= LONGEST_TITLE).then(|| (title.into(), page.pagerank))
+            })
+            .collect();
+        titles.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        titles.dedup_by(|next, kept| next.0 == kept.0);
+        Autocomplete { terms, titles }
     }
 
     /// Returns up to `limit` vocabulary terms starting with `prefix`, most
@@ -147,7 +166,28 @@ impl Autocomplete {
             matches.truncate(limit);
         }
         matches.sort_unstable_by(order);
-        matches.into_iter().map(|(term, _)| term.to_string()).collect()
+        let mut suggestions = self.titles_starting_with(&prefix, limit);
+        for (term, _) in matches {
+            if suggestions.len() >= limit {
+                break;
+            }
+            if !suggestions.iter().any(|title| **title == **term) {
+                suggestions.push(term.to_string());
+            }
+        }
+        suggestions
+    }
+
+    fn titles_starting_with(&self, prefix: &str, limit: usize) -> Vec<String> {
+        // One letter says too little to rank thousands of titles for.
+        if prefix.chars().count() < 2 {
+            return Vec::new();
+        }
+        let from = self.titles.partition_point(|(title, _)| **title < *prefix);
+        let count = self.titles[from..].partition_point(|(title, _)| title.starts_with(prefix));
+        let mut matches: Vec<&(Box<str>, f32)> = self.titles[from..from + count].iter().collect();
+        matches.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        matches.into_iter().take(limit).map(|(title, _)| title.to_string()).collect()
     }
 
     /// The query with every unknown word replaced by the closest known one,
@@ -208,12 +248,15 @@ mod tests {
             terms: [("langage", 1), ("language", 90), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
                 .map(|(term, frequency)| (term.into(), frequency))
                 .into(),
+            titles: [("you tube", 1.0), ("youth", 0.5), ("youtube", 9.0)].map(|(t, w)| (t.into(), w)).into(),
         };
         assert_eq!(words.correct("Rust programing langauge").unwrap(), "Rust programming language");
         assert_eq!(words.correct("rusk").unwrap(), "rust");
         assert_eq!(words.correct("rust language"), None);
         assert_eq!(words.correct("\"langauge\" site:langauge.org -langauge"), None);
         assert_eq!(words.correct("zebra"), None);
+        assert_eq!(words.suggest("you", 2), ["youtube", "you tube"]);
+        assert_eq!(words.suggest("lang", 2), ["language", "languages"]);
     }
 
     #[test]

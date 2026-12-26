@@ -1,11 +1,11 @@
-//! `!bang` shortcuts, DuckDuckGo-style: a query containing a recognized
+//! `!bang` shortcuts: a query containing a recognized
 //! `!trigger` token redirects straight to that site's own search instead
 //! of running against the local index — useful for the (very common)
 //! case where the person actually wants "search YouTube for X", not
 //! "search whatever Nexus has indexed for X".
 //!
 //! The bang can appear anywhere in the query (`!yt rust talks` and
-//! `rust talks !yt` both work), matching how DuckDuckGo's bangs behave,
+//! `rust talks !yt` both work),
 //! since people don't reliably type it in the same position every time.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 /// One recognized bang shortcut.
 #[derive(Debug, Clone, Copy)]
 pub struct Bang {
-    /// The trigger word, without the leading `!` (e.g. `"g"`).
+    /// The trigger word, without the leading `!` (e.g. `"w"`).
     pub trigger: &'static str,
     /// A human-readable name for the target site, shown in UI/CLI output.
     pub name: &'static str,
@@ -22,16 +22,13 @@ pub struct Bang {
     pub url_template: &'static str,
 }
 
-/// The built-in bang table. Deliberately a short, curated set rather than
-/// DuckDuckGo's thousands — these are the ones a search-engine project's
+/// The built-in bang table. Deliberately a short, curated set of sites
+/// with content of their own, not other web search engines — these are the ones a search-engine project's
 /// own users are overwhelmingly likely to want, and a short list is easier
 /// to keep meaningful and correct than an exhaustive one. See
 /// [`crate::config::PrivacyConfig`] (or wherever bangs end up in config,
 /// if extended) for adding custom ones without a code change.
 pub const BUILTIN_BANGS: &[Bang] = &[
-    Bang { trigger: "g", name: "Google", url_template: "https://www.google.com/search?q={}" },
-    Bang { trigger: "ddg", name: "DuckDuckGo", url_template: "https://duckduckgo.com/?q={}" },
-    Bang { trigger: "b", name: "Bing", url_template: "https://www.bing.com/search?q={}" },
     Bang { trigger: "w", name: "Wikipedia", url_template: "https://en.wikipedia.org/wiki/Special:Search?search={}" },
     Bang { trigger: "yt", name: "YouTube", url_template: "https://www.youtube.com/results?search_query={}" },
     Bang { trigger: "gh", name: "GitHub", url_template: "https://github.com/search?q={}" },
@@ -44,7 +41,6 @@ pub const BUILTIN_BANGS: &[Bang] = &[
     Bang { trigger: "tw", name: "Twitter/X", url_template: "https://twitter.com/search?q={}" },
     Bang { trigger: "az", name: "Amazon", url_template: "https://www.amazon.com/s?k={}" },
     Bang { trigger: "maps", name: "Google Maps", url_template: "https://www.google.com/maps/search/{}" },
-    Bang { trigger: "img", name: "Google Images", url_template: "https://www.google.com/search?tbm=isch&q={}" },
     Bang { trigger: "arxiv", name: "arXiv", url_template: "https://arxiv.org/abs/{}" },
     Bang { trigger: "wa", name: "Wolfram Alpha", url_template: "https://www.wolframalpha.com/input?i={}" },
 ];
@@ -146,10 +142,10 @@ mod tests {
     #[test]
     fn resolves_leading_bang() {
         let table = BangTable::from_builtin();
-        let m = table.resolve("!g rust ownership").unwrap();
-        assert_eq!(m.name, "Google");
+        let m = table.resolve("!r rust ownership").unwrap();
+        assert_eq!(m.name, "Reddit");
         assert_eq!(m.remaining_query, "rust ownership");
-        assert!(m.url.starts_with("https://www.google.com/search?q="));
+        assert!(m.url.starts_with("https://www.reddit.com/search/?q="));
         assert!(m.url.contains("rust%20ownership") || m.url.contains("rust+ownership"));
     }
 
@@ -172,8 +168,8 @@ mod tests {
     #[test]
     fn is_case_insensitive() {
         let table = BangTable::from_builtin();
-        let m = table.resolve("!G rust").unwrap();
-        assert_eq!(m.name, "Google");
+        let m = table.resolve("!YT rust").unwrap();
+        assert_eq!(m.name, "YouTube");
         let m2 = table.resolve("!GH nexus").unwrap();
         assert_eq!(m2.name, "GitHub");
     }
@@ -200,9 +196,9 @@ mod tests {
     #[test]
     fn custom_bang_can_be_added_and_overrides_builtin() {
         let mut table = BangTable::from_builtin();
-        table.add_custom("g", "My Custom Google Mirror", "https://example.com/search?q={}");
-        let m = table.resolve("!g rust").unwrap();
-        assert_eq!(m.name, "My Custom Google Mirror");
+        table.add_custom("w", "My Mirror", "https://example.com/search?q={}");
+        let m = table.resolve("!w rust").unwrap();
+        assert_eq!(m.name, "My Mirror");
         assert!(m.url.starts_with("https://example.com/search?q="));
     }
 
