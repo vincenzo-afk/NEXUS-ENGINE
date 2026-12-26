@@ -13,7 +13,21 @@
     { name: 'Science and health', sites: 'nasa.gov, noaa.gov, usgs.gov, cdc.gov, nih.gov, who.int, cern.ch' },
     { name: 'Standards', sites: 'rfc-editor.org, ietf.org, w3.org, iana.org, unicode.org' },
   ];
-  const MODES = { web: 'Search the web', local: 'Search your files', tor: 'Search onion pages' };
+  const MODES = {
+    web: 'Search the web',
+    images: 'Search pictures',
+    news: 'Search the news',
+    recipes: 'Search recipes',
+    health: 'Search health sites',
+    shopping: 'Search shops and reviews',
+    local: 'Search your files',
+    tor: 'Search onion pages',
+  };
+  // These search web pages, but only on sites about the subject.
+  const TOPICS = ['recipes', 'health', 'shopping'];
+  // These come from other servers as you search, not from the index.
+  const LIVE = ['images', 'news'];
+  const LIVE_PAGE_SIZE = { images: 30, news: 20 };
 
   const $ = (id) => document.getElementById(id);
   const input = $('search-input');
@@ -24,6 +38,7 @@
   const state = {
     query: '',
     mode: 'web',
+    newsTopic: '',
     page: 1,
     results: [],
     total: 0,
@@ -90,6 +105,9 @@
     applyTheme(next);
   }
 
+  // The server knows four kinds of index; the other tabs are views of the web.
+  const indexMode = () => (TOPICS.includes(state.mode) || LIVE.includes(state.mode) ? 'web' : state.mode);
+
   /* ---------- Address: everything needed to repeat a search ---------- */
   function filters() {
     return {
@@ -100,8 +118,9 @@
   }
 
   function writeAddress() {
-    const params = new URLSearchParams({ q: state.query });
+    const params = new URLSearchParams(state.query ? { q: state.query } : {});
     if (state.mode !== 'web') params.set('m', state.mode);
+    if (state.mode === 'news' && state.newsTopic) params.set('t', state.newsTopic);
     if (state.page > 1) params.set('p', state.page);
     for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
     const target = '#' + params;
@@ -116,9 +135,10 @@
     $('filter-filetype').value = params.get('filetype') || '';
     $('filter-date').value = params.get('date') || '';
     showGroups();
+    state.newsTopic = params.get('t') || '';
     showMode(params.get('m') || 'web');
     showClearButton();
-    if (query) search({ page: parseInt(params.get('p'), 10) || 1, record: false });
+    if (query || state.mode === 'news') search({ page: parseInt(params.get('p'), 10) || 1, record: false });
     else goHome();
   }
 
@@ -137,10 +157,17 @@
     state.mode = MODES[mode] ? mode : 'web';
     document.body.dataset.searchMode = state.mode;
     input.placeholder = MODES[state.mode];
-    for (const tab of tabs.querySelectorAll('[data-mode]')) {
+    for (const tab of document.querySelectorAll('[data-mode]')) {
       tab.setAttribute('aria-pressed', String(tab.dataset.mode === state.mode));
       if (tab.dataset.mode === state.mode) tab.hidden = false;
     }
+    const isLive = LIVE.includes(state.mode);
+    $('filter-toggle').hidden = isLive;
+    if (isLive) $('filter-panel').hidden = true;
+    $('news-topics').hidden = state.mode !== 'news';
+    const tab = tabs.querySelector('[aria-pressed="true"]');
+    // On a phone the tabs are wider than the screen.
+    if (tab) tabs.scrollLeft = tab.offsetLeft - (tabs.clientWidth - tab.offsetWidth) / 2;
   }
 
   // The other tabs appear only when there is something behind them.
@@ -151,6 +178,13 @@
       const files = health.documents - health.web_pages;
       tabs.querySelector('[data-mode="local"]').hidden = files <= 0 && state.mode !== 'local';
       tabs.querySelector('[data-mode="tor"]').hidden = !health.tor_configured && state.mode !== 'tor';
+      const offered = [...(health.live ? LIVE : []), ...(health.topics || [])];
+      for (const mode of [...LIVE, ...TOPICS]) {
+        for (const tab of document.querySelectorAll('[data-mode="' + mode + '"]')) {
+          tab.hidden = !offered.includes(mode) && state.mode !== mode;
+        }
+      }
+      $('api-news-part').hidden = !health.live;
     }).catch(() => {});
   }
 
@@ -159,12 +193,16 @@
     const { page = 1, record = true } = options || {};
     const query = input.value.trim();
     closeSuggestions();
-    if (!query) return goHome();
+    // Without words, the news tab shows the headlines.
+    if (!query && state.mode !== 'news') return goHome();
 
     state.query = query;
     state.page = page;
     state.selected = -1;
-    const params = new URLSearchParams({ q: query, n: PAGE_SIZE, mode: state.mode });
+    if (LIVE.includes(state.mode)) return searchLive(record);
+
+    const params = new URLSearchParams({ q: query, n: PAGE_SIZE, mode: indexMode() });
+    if (TOPICS.includes(state.mode)) params.set('topic', state.mode);
     if (page > 1) params.set('p', page);
     for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
     if (state.mode !== 'local') {
@@ -182,13 +220,26 @@
       return;
     }
 
+    $('filter-toggle').classList.toggle('in-use', Object.values(filters()).some(Boolean));
+    fetchAndShow(url, record, render);
+  }
+
+  function searchLive(record) {
+    const params = new URLSearchParams(state.query ? { q: state.query } : {});
+    if (state.mode === 'news' && state.newsTopic) params.set('topic', state.newsTopic);
+    if (state.page > 1) params.set('p', state.page);
+    const query = params.toString();
+    fetchAndShow('/' + state.mode + (query ? '?' + query : ''), record, state.mode === 'news' ? renderNews : renderImages);
+  }
+
+  // Fetches what the current search asks for and shows it with `show`.
+  function fetchAndShow(url, record, show) {
     if (state.request) state.request.abort();
     const request = new AbortController();
     state.request = request;
 
-    document.title = query + ' - Nexus';
+    document.title = (state.query || "Today's news") + ' - Nexus';
     document.body.classList.add('has-results');
-    $('filter-toggle').classList.toggle('in-use', Object.values(filters()).some(Boolean));
     $('empty-section').hidden = true;
     $('error-section').hidden = true;
     $('results-section').hidden = false;
@@ -203,10 +254,9 @@
       }))
       .then((data) => {
         if (request.signal.aborted) return;
-        state.results = data.results || [];
-        state.total = data.total || 0;
-        render(data);
-        if (record) remember(query);
+        results.removeAttribute('aria-busy');
+        show(data, request.signal);
+        if (record && state.query) remember(state.query);
       })
       .catch((error) => {
         if (request.signal.aborted) return;
@@ -230,9 +280,14 @@
   }
 
   /* ---------- Results ---------- */
-  function render(data) {
-    results.removeAttribute('aria-busy');
+  function render(data, signal) {
+    state.results = data.results || [];
+    state.total = data.total || 0;
+    results.className = 'results';
     results.replaceChildren(...state.results.map(renderResult));
+    $('card').hidden = true;
+    if (data.card) showCard(signal);
+    else if (state.mode === 'web' && state.page === 1 && state.health && state.health.live) showTopStories(signal);
 
     const answer = data.instant_answer;
     $('instant-answer').hidden = !answer;
@@ -271,13 +326,194 @@
     $('ai-ask').disabled = false;
   }
 
+  /* ---------- News, pictures and cards ---------- */
+  function hideExtras() {
+    for (const id of ['instant-answer', 'summary', 'card', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
+    $('export-csv-btn').hidden = $('export-json-btn').hidden = true;
+  }
+
+  function renderNews(data) {
+    hideExtras();
+    state.results = (data.articles || []).map((article) => ({ ...article, is_web: true }));
+    state.total = data.total || 0;
+    results.className = 'results';
+    results.replaceChildren(...state.results.map(renderStory));
+    $('news-topics').replaceChildren(...['', ...(data.topics || [])].map((topic) => {
+      const chip = make('button', 'chip', topic ? topic[0].toUpperCase() + topic.slice(1) : 'Top stories');
+      chip.type = 'button';
+      chip.setAttribute('aria-pressed', String(topic === state.newsTopic));
+      chip.addEventListener('click', () => { state.newsTopic = topic; search({ record: false }); });
+      return chip;
+    }));
+    $('results-stats').textContent = !state.results.length ? ''
+      : state.query ? state.total.toLocaleString() + (state.total === 1 ? ' story' : ' stories') + ' from the past month'
+        : 'From the news feeds of the publishers named';
+    renderPages();
+    if (!state.results.length) renderEmpty();
+  }
+
+  function renderStory(story) {
+    const item = make('article', 'result story');
+    item.setAttribute('role', 'listitem');
+    const link = make('a', 'result-link');
+    link.href = safeUrl(story.url);
+    link.rel = 'noopener noreferrer';
+    const from = make('div', 'story-from');
+    from.append(make('span', 'story-source', story.source), ' · ', make('time', '', ago(story.published)));
+    link.append(from, make('h2', 'result-title', story.title));
+    item.append(link);
+    if (story.excerpt) item.append(make('p', 'result-snippet', story.excerpt));
+    return item;
+  }
+
+  function ago(seconds) {
+    const minutes = Math.max(1, Math.round((Date.now() / 1000 - seconds) / 60));
+    const count = (n, unit) => n + ' ' + unit + (n === 1 ? '' : 's') + ' ago';
+    if (minutes < 60) return count(minutes, 'minute');
+    if (minutes < 24 * 60) return count(Math.round(minutes / 60), 'hour');
+    return count(Math.round(minutes / 60 / 24), 'day');
+  }
+
+  // Fresh stories that are about exactly this, below the first few results.
+  function showTopStories(signal) {
+    const MAX_AGE = 3 * 24 * 60 * 60;
+    fetch('/news?' + new URLSearchParams({ q: state.query }), { signal })
+      .then((res) => (res.ok ? res.json() : {}))
+      .then((data) => {
+        const isFresh = (story) => story.in_title && Date.now() / 1000 - story.published < MAX_AGE;
+        const stories = (data.articles || []).filter(isFresh).slice(0, 3);
+        if (signal.aborted || !stories.length) return;
+        const box = make('section', 'top-stories');
+        box.setAttribute('aria-label', 'News');
+        const more = make('a', '', 'More news');
+        more.href = '/#' + new URLSearchParams({ q: state.query, m: 'news' });
+        const list = make('div', 'top-stories-list');
+        list.append(...stories.map((story) => {
+          const link = make('a', 'top-story');
+          link.href = safeUrl(story.url);
+          link.rel = 'noopener noreferrer';
+          link.append(make('span', 'story-source', story.source), make('b', '', story.title), make('time', '', ago(story.published)));
+          return link;
+        }));
+        const head = make('div', 'top-stories-head');
+        head.append(make('h2', '', 'In the news'), more);
+        box.append(head, list);
+        const after = results.children[Math.min(3, results.children.length) - 1];
+        if (after) after.after(box);
+        else results.append(box);
+      })
+      .catch(() => {});
+  }
+
+  function renderImages(data) {
+    hideExtras();
+    const images = data.images || [];
+    state.results = images.map((image) => ({ ...image, url: image.page, is_web: true }));
+    state.total = data.has_more ? (state.page + 1) * LIVE_PAGE_SIZE.images : (state.page - 1) * LIVE_PAGE_SIZE.images + images.length;
+    results.className = 'results images';
+    results.replaceChildren(...images.map((image) => {
+      const item = make('figure', 'result image');
+      item.setAttribute('role', 'listitem');
+      item.style.setProperty('--ratio', String(image.width / image.height));
+      const link = make('a');
+      link.href = safeUrl(image.page);
+      link.rel = 'noopener noreferrer';
+      const picture = make('img');
+      Object.assign(picture, { loading: 'lazy', alt: image.title, width: image.width, height: image.height });
+      picture.addEventListener('error', () => item.remove());
+      picture.src = safeUrl(image.thumbnail);
+      link.append(picture);
+      const about = make('figcaption');
+      about.append(make('span', 'image-title', image.title), make('span', 'image-by', [image.author, image.license].filter(Boolean).join(' · ')));
+      item.append(link, about);
+      return item;
+    }));
+    $('results-stats').textContent = images.length ? 'Free to use under the licence shown, from Wikimedia Commons' : '';
+    renderPages();
+    if (!images.length) renderEmpty();
+  }
+
+  function showCard(signal) {
+    fetch('/card?' + new URLSearchParams({ q: state.query }), { signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (signal.aborted || !data || !CARDS[data.kind]) return;
+        const source = make('p', 'summary-source', 'From ');
+        const link = make('a', '', data.source.name);
+        link.href = safeUrl(data.source.url);
+        link.rel = 'noopener noreferrer';
+        source.append(link);
+        $('card').replaceChildren(...CARDS[data.kind](data), source);
+        $('card').hidden = false;
+      })
+      .catch(() => {});
+  }
+
+  const CARDS = {
+    weather(data) {
+      // Computers all over the world are set to American English.
+      const fahrenheit = /-US$/.test(navigator.language) && /^America\/|Honolulu/.test(Intl.DateTimeFormat().resolvedOptions().timeZone);
+      const degrees = (celsius) => Math.round(fahrenheit ? celsius * 1.8 + 32 : celsius) + '°';
+      const wind = fahrenheit ? Math.round(data.wind / 1.609) + ' mph' : Math.round(data.wind) + ' km/h';
+      const now = make('p', 'card-main', degrees(data.temperature) + (fahrenheit ? 'F' : 'C'));
+      now.append(make('span', 'card-side', data.sky));
+      const days = make('ul', 'days');
+      days.append(...data.days.map((day, i) => {
+        const row = make('li');
+        // The date alone would count as midnight in London.
+        const name = i ? new Date(day.date + 'T12:00').toLocaleDateString(undefined, { weekday: 'short' }) : 'Today';
+        const range = make('span', '', degrees(day.high) + ' ');
+        range.append(make('span', 'low', degrees(day.low)));
+        row.append(make('b', '', name), make('span', 'day-sky', day.sky), range, make('span', 'low', (day.rain ?? 0) + '% rain'));
+        return row;
+      }));
+      return [
+        make('h2', '', data.place), now,
+        make('p', 'card-note', 'Feels like ' + degrees(data.feels_like) + ' · Humidity ' + data.humidity + '% · Wind ' + wind),
+        days,
+      ];
+    },
+    time(data) {
+      const clock = make('p', 'card-main');
+      const date = make('p', 'card-note');
+      const tick = () => {
+        // Shifted by the offset, UTC reads as the time there.
+        const there = new Date(Date.now() + data.utc_offset_seconds * 1000);
+        const show = (options) => there.toLocaleString(undefined, { timeZone: 'UTC', ...options });
+        clock.textContent = show({ hour: 'numeric', minute: '2-digit' });
+        date.textContent = show({ weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+        if (clock.isConnected || !timer) return;
+        clearInterval(timer);
+      };
+      let timer = null;
+      tick();
+      timer = setInterval(tick, 5000);
+      return [make('h2', '', 'Time in ' + data.place), clock, date];
+    },
+    currency(data) {
+      const money = (value) => value.toLocaleString(undefined, { maximumFractionDigits: value < 1 ? 4 : 2 });
+      return [
+        make('h2', '', money(data.amount) + ' ' + data.from + ' ='),
+        make('p', 'card-main', money(data.result) + ' ' + data.to),
+        make('p', 'card-note', '1 ' + data.from + ' = ' + data.rate + ' ' + data.to + ', rate of ' + data.date),
+      ];
+    },
+    definition(data) {
+      return [make('h2', '', data.word), ...data.senses.flatMap((sense) => {
+        const meanings = make('ol');
+        meanings.append(...sense.meanings.map((meaning) => make('li', '', meaning)));
+        return [make('h3', '', sense.part || ''), meanings];
+      })];
+    },
+  };
+
   // Runs only when asked for: it sends the question to the AI service the
   // owner of this server configured.
   function askAi() {
     const query = state.query;
     $('ai-ask').disabled = true;
     $('ai-text').textContent = 'Reading the pages…';
-    fetch('/ask?' + new URLSearchParams({ q: query, mode: state.mode }))
+    fetch('/ask?' + new URLSearchParams({ q: query, mode: indexMode() }))
       .then((res) => res.json().then((data) => { if (!res.ok) throw new Error(data.error); return data; }))
       .then((data) => {
         if (query !== state.query) return;
@@ -424,6 +660,7 @@
     const call = (path) => 'curl -H "Authorization: Bearer ' + key + '" "' + location.origin + path + '"';
     $('api-key').textContent = key;
     $('api-search').textContent = call('/api/v1/search?q=solar+eclipse');
+    $('api-news').textContent = call('/api/v1/news?q=climate');
     $('api-page').textContent = call('/api/v1/page?url=https://en.wikipedia.org/wiki/Solar_eclipse');
     $('api-mcp').textContent = location.origin + '/mcp';
   }
@@ -546,7 +783,8 @@
 
   function renderPages() {
     const nav = $('pagination');
-    const last = Math.min(Math.ceil(state.total / PAGE_SIZE), MAX_PAGES);
+    const isLive = LIVE.includes(state.mode);
+    const last = Math.min(Math.ceil(state.total / (isLive ? LIVE_PAGE_SIZE[state.mode] : PAGE_SIZE)), isLive ? 50 : MAX_PAGES);
     nav.replaceChildren();
     nav.hidden = last <= 1;
     if (last <= 1) return;
@@ -572,9 +810,10 @@
   function renderEmpty() {
     const noWebPages = state.mode === 'web' && state.health && state.health.web_pages === 0;
     $('empty-section').hidden = false;
-    $('empty-title').textContent = noWebPages ? 'No web pages indexed yet' : 'Nothing found for “' + state.query + '”';
+    $('empty-title').textContent = noWebPages ? 'No web pages indexed yet' : 'Nothing found' + (state.query ? ' for “' + state.query + '”' : '');
     $('empty-message').textContent = noWebPages
       ? 'Nexus searches the pages it has crawled itself. Add a site to get started:'
+      : LIVE.includes(state.mode) ? 'Check the spelling or use fewer words.'
       : 'Check the spelling, use fewer words, or clear the filters.';
     $('empty-command').hidden = !noWebPages;
     $('empty-command').textContent = 'nexus crawl https://example.com --max-pages 100';
@@ -633,7 +872,7 @@
     if (state.suggestRequest) state.suggestRequest.abort();
     const request = new AbortController();
     state.suggestRequest = request;
-    fetch('/suggest?' + new URLSearchParams({ prefix: typed, mode: state.mode }), { signal: request.signal })
+    fetch('/suggest?' + new URLSearchParams({ prefix: typed, mode: indexMode() }), { signal: request.signal })
       .then((res) => (res.ok ? res.json() : []))
       .catch(() => [])
       .then((data) => {
@@ -873,6 +1112,14 @@
     showMode(mode);
     state.results = [];
     search({ record: false });
+  });
+  $('home-links').addEventListener('click', (event) => {
+    const mode = event.target.dataset.mode;
+    if (!mode) return;
+    // Pressing it again goes back to searching everything.
+    showMode(mode === state.mode ? 'web' : mode);
+    if (mode === 'news' || input.value.trim()) search({ record: false });
+    else input.focus();
   });
   $('filter-toggle').addEventListener('click', () => {
     const show = $('filter-panel').hidden;

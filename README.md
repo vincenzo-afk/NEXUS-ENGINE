@@ -8,7 +8,7 @@
 
 [Documentation](#getting-started) · [HTTP API](#http-api) · [Report a bug](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=bug_report.md) · [Request a feature](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=feature_request.md)
 
-**Try it: <https://nexus-engine-sage.vercel.app>.** The hosted site searches about 900 curated pages; run Nexus yourself to search your own files and any site you crawl.
+**Try it: <https://nexus-engine-sage.vercel.app>.** The hosted site searches more than 170,000 pages, plus live news and pictures; run Nexus yourself to search your own files and any site you crawl.
 
 ## Table of contents
 
@@ -62,7 +62,7 @@ The executable parses CLI input and dispatches to the library modules. The HTTP 
 
 | Area | Verified technology |
 | --- | --- |
-| Language and edition | Rust 2021; package version `0.5.0`. [1] |
+| Language and edition | Rust 2021; package version `0.6.0`. [1] |
 | CLI | `clap` 4.4.18 with derived subcommands. [1] [2] |
 | HTTP and WebSocket | `tiny_http` 0.12 and `tungstenite` 0.21. [1] |
 | Crawl and extraction | `reqwest`, `scraper`, `quick-xml`, `pdf-extract`, and format-specific extractors. [1] |
@@ -147,7 +147,20 @@ nexus search "release notes" --mode both --limit 10
 
 ### What the web interface searches
 
-The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first. When nothing matches, the page links to the same search on other engines.
+The page opens on **Web**, which only ever shows crawled pages. **My files** is a separate tab that appears once a folder is indexed; local files, and suggestions taken from them, never show up under Web. Nexus searches the pages it has crawled itself, not the whole internet, so `nexus crawl` some sites first.
+
+**Recipes**, **Health** and **Shopping** appear once the index has pages from several sites about them; [topics.rs](src/api/topics.rs) lists those sites.
+
+### News, pictures and cards
+
+These ask other servers as you search, so they are off until you add this to the configuration:
+
+```toml
+[live]
+enabled = true
+```
+
+**News** then shows headlines from publishers' own feeds, **Images** shows freely licensed pictures from Wikimedia Commons, and searches such as `weather in chennai`, `100 usd to inr`, `time in tokyo` or `define serendipity` get an answer card. [PRIVACY.md](PRIVACY.md#live-information) lists what each service is sent.
 
 Singular and plural forms find each other (`batteries`, `battery`), question words such as "how" need not appear on a page, and when few pages contain every word, pages with most of them follow, marked with what is missing. Put words in quotes to match them exactly, or write `AND` between them to require all.
 
@@ -185,11 +198,13 @@ nexus serve --bind 127.0.0.1:8080
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Reports index and service health. |
-| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites. |
+| `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites; `topic` limits the search to one subject. |
 | `POST` | `/api/keys` | Creates an API key. |
-| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 100), `page` and `site`. |
+| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 50), `page`, `site` and `topic` (`recipes`, `health` or `shopping`). |
+| `GET` | `/api/v1/news` | Recent news stories about `q`, or the headlines without it; needs a key and `[live]`. |
 | `GET` | `/api/v1/page?url=...` | Returns the stored text of a result; needs a key. |
-| `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search` and `read_page`. A key is optional. |
+| `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search`, `read_page` and, with `[live]`, `news`. A key is optional. |
+| `GET` | `/news`, `/images`, `/card` | Live news, pictures and answer cards for `q`; only with `[live]`. |
 | `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
 | `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
@@ -231,6 +246,7 @@ NEXUS-ENGINE/
 │   ├── lib.rs              # Library and WASM-facing surface
 │   ├── api/                # HTTP, OpenSearch, rate-limit, and WebSocket services
 │   ├── browser/            # WASM and IndexedDB bindings
+│   ├── live/               # News, pictures and answer cards from other servers
 │   ├── cli/                # Command definitions and command handlers
 │   ├── search/             # Retrieval and snippets
 │   ├── web/ and webdoc/    # Crawler, robots, sitemaps, and PageRank metadata
@@ -252,7 +268,7 @@ NEXUS-ENGINE/
 | ✅ | Crawler bounds, robots handling, link graph scoring, query parsing, suggestions, and explainable ranking fields. |
 | ⚠️ | The `tor` mode searches already-indexed onion documents; it needs a configured and reachable Tor proxy to crawl or reach onion services. |
 | ⚠️ | Optional AI features are disabled until an OpenAI-compatible endpoint and API key are configured. |
-| ⚠️ | This repository does not include a container image or cloud deployment manifest; deploy the compiled binary behind an environment-appropriate gateway. |
+| ⚠️ | News, pictures and answer cards ask other servers and are off until `[live]` is enabled. |
 | ⚠️ | The Cargo manifest declares MIT, but a root `LICENSE` text file is not present in this revision. |
 
 The project’s changelog is its [Git history](https://github.com/vincenzo-afk/NEXUS-ENGINE/commits/main).

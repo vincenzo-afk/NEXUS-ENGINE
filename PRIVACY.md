@@ -13,6 +13,9 @@ can control in `config.toml`.
   leaves your machine. Web search (`nexus crawl`, `nexus search`) makes
   outbound HTTP requests only to fetch the pages you ask it to crawl —
   never to a Nexus-operated server, because there isn't one.
+- **Live information is off by default.** With `[live] enabled = true`, the
+  News, Images and card features ask other servers, listed under
+  [Live information](#live-information).
 - **No tracking cookies.** The bundled frontend and search API don't set
   cookies or any other cross-session tracking identifier.
 - **API keys are anonymous and not stored.** A key holds a random number and a
@@ -109,6 +112,24 @@ implicit:
   those existing settings (e.g. not persisting session-linked events
   when `anonymize_queries` is enabled), which is not automatic just
   because the struct exists.
+
+## Live information
+
+News, pictures and cards change too often for an index. Where `[live]` is
+turned on, as on the hosted site, the Nexus server asks these services:
+
+| Feature | Service | What it is sent |
+|---|---|---|
+| News | The publishers' public feeds | Nothing about your search: every feed is fetched whole |
+| Images | Wikimedia Commons, or Wikipedia when it is busy | The words searched for |
+| Weather, time elsewhere | Open-Meteo | The place in your search |
+| Exchange rates | Frankfurter | The two currencies |
+| "define ..." | Wiktionary | The word |
+
+The requests come from the server, so these services do not see your address.
+There is one exception: in the Images tab your browser loads the pictures from
+Wikimedia directly, without saying which page you are on. Cards are only looked
+up for searches that ask for one.
 
 ## The hosted site
 

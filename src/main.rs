@@ -30,6 +30,7 @@ mod entity;
 mod error;
 mod extract;
 mod federation;
+mod live;
 mod formats;
 mod fs;
 mod graph;

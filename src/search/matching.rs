@@ -550,6 +550,11 @@ impl<'a> Evaluator<'a> {
                 let inner = self.filter(inner)?;
                 Box::new(move |id| !inner(id))
             }
+            // Such as a group of sites.
+            Or(children) => {
+                let children = children.iter().map(|child| self.filter(child)).collect::<Option<Vec<_>>>()?;
+                Box::new(move |id| children.iter().any(|child| child(id)))
+            }
             FilterExt(ext) => Box::new(move |id| store.get(id).is_some_and(|m| m.extension == *ext)),
             FilterPath(part) => Box::new(move |id| {
                 store.lowercase_names(id).is_some_and(|(_, path)| path.contains(part.as_str()))
@@ -594,7 +599,7 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 Box::new(move |id| documents.contains(&id) && store.get(id).is_some())
             }
-            Term(_) | Phrase(_) | Prefix(_) | Wildcard(_) | Fuzzy { .. } | And(_) | Or(_) => {
+            Term(_) | Phrase(_) | Prefix(_) | Wildcard(_) | Fuzzy { .. } | And(_) => {
                 return None
             }
         })

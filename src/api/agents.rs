@@ -5,6 +5,7 @@
 //! | --- | --- |
 //! | `POST /api/keys` | Creates a key |
 //! | `GET /api/v1/search?q=` | Searches; needs a key |
+//! | `GET /api/v1/news?q=` | Recent news, if turned on; needs a key |
 //! | `GET /api/v1/page?url=` | The saved text of an indexed page; needs a key |
 //! | `POST /mcp` | Model Context Protocol (streamable HTTP); a key is optional |
 //!
@@ -111,6 +112,14 @@ pub(super) struct Service<'a> {
     pub personalization_cache: &'a PersonalizationCache,
     pub rate_limiter: &'a RateLimiter,
     pub options: &'a ServeOptions,
+    pub live: Option<&'a crate::live::Live>,
+}
+
+/// Which pages a program wants results from.
+#[derive(Default)]
+struct Only {
+    site: Option<String>,
+    topic: Option<String>,
 }
 
 struct Failure(u16, String);
@@ -174,7 +183,7 @@ impl Service<'_> {
             }
             "/api/keys" | "/mcp" => Err(Failure::new(405, "use POST")),
             _ if is_post => Err(Failure::new(405, "use GET")),
-            "/api/v1/search" | "/api/v1/page" => {
+            "/api/v1/search" | "/api/v1/page" | "/api/v1/news" => {
                 self.admit(key.as_deref(), client, true)?;
                 let params = super::parse_query_string(query);
                 if path == "/api/v1/page" {
@@ -185,7 +194,11 @@ impl Service<'_> {
                     Some(text) => text.parse().map_err(|_| Failure::new(400, format!("{name} must be a number"))),
                 };
                 let q = params.get("q").map(String::as_str).unwrap_or_default();
-                self.search(q, number("limit", 10)?, number("page", 1)?, params.get("site").cloned())
+                if path == "/api/v1/news" {
+                    return self.news(q, number("limit", 10)?, number("page", 1)?);
+                }
+                let only = Only { site: params.get("site").cloned(), topic: params.get("topic").cloned() };
+                self.search(q, number("limit", 10)?, number("page", 1)?, only)
             }
             _ => Err(Failure::new(404, format!("not found: {path}"))),
         }
@@ -217,7 +230,7 @@ impl Service<'_> {
         if allowed { Ok(()) } else { Err(Failure::new(429, "too many requests, please slow down")) }
     }
 
-    fn search(&self, q: &str, limit: usize, page: usize, site: Option<String>) -> Answer {
+    fn search(&self, q: &str, limit: usize, page: usize, only: Only) -> Answer {
         if q.trim().is_empty() {
             return Err(Failure::new(400, "missing the search words (q)"));
         }
@@ -227,7 +240,8 @@ impl Service<'_> {
         self.rate_limiter.validate_pagination(offset, limit).map_err(|e| Failure::new(400, e))?;
         // Programs only ever see web pages, on every kind of server.
         let mut params = HashMap::from([("mode".to_string(), "web".to_string())]);
-        params.extend(site.map(|site| ("site".to_string(), site)));
+        params.extend(only.site.map(|site| ("site".to_string(), site)));
+        params.extend(only.topic.map(|topic| ("topic".to_string(), topic)));
         let found = run_search(
             self.index,
             self.content_cache,
@@ -241,6 +255,24 @@ impl Service<'_> {
         )
         .map_err(|e| Failure::new(400, e.to_string()))?;
         Ok(compact(&found, page.max(1)))
+    }
+
+    /// Recent stories about `q`, or the headlines if it is empty.
+    fn news(&self, q: &str, limit: usize, page: usize) -> Answer {
+        let live = self.live.ok_or_else(|| Failure::new(404, "this server has no news"))?;
+        self.rate_limiter.validate_query(q).map_err(|e| Failure::new(400, e))?;
+        let limit = limit.clamp(1, 50);
+        let found = live.news(q, None, page.max(1).saturating_sub(1).saturating_mul(limit), limit);
+        let articles: Vec<Value> = found
+            .articles
+            .iter()
+            .map(|article| {
+                let date = chrono::DateTime::from_timestamp(article.published, 0).map(|date| date.to_rfc3339());
+                json!({ "title": article.title, "url": article.url, "source": article.source,
+                        "excerpt": article.excerpt, "published": date })
+            })
+            .collect();
+        Ok(json!({ "query": q, "total": found.total, "page": page.max(1), "articles": articles }))
     }
 
     fn page(&self, url: &str) -> Answer {
@@ -277,16 +309,18 @@ impl Service<'_> {
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
+            "tools/list" => json!({ "tools": tools(self.live.is_some()) }),
             "tools/call" => {
                 let arguments = &params["arguments"];
                 let text = |name: &str| arguments[name].as_str().unwrap_or_default();
                 let number = |name: &str, default| arguments[name].as_u64().map_or(default, |n| n as usize);
                 let answer = match params["name"].as_str().unwrap_or_default() {
                     "search" => {
-                        let site = arguments["site"].as_str().map(str::to_string);
-                        self.search(text("query"), number("limit", 10), number("page", 1), site)
+                        let given = |name: &str| arguments[name].as_str().map(str::to_string);
+                        let only = Only { site: given("site"), topic: given("topic") };
+                        self.search(text("query"), number("limit", 10), number("page", 1), only)
                     }
+                    "news" => self.news(text("query"), number("limit", 10), number("page", 1)),
                     "read_page" => self.page(text("url")),
                     other => return rpc_error(id, -32602, &format!("unknown tool: {other}")),
                 };
@@ -313,8 +347,9 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tools() -> Value {
-    json!([
+fn tools(with_news: bool) -> Value {
+    let topics: Vec<&str> = super::topics::TOPICS.iter().map(|topic| topic.name).collect();
+    let mut tools = json!([
         {
             "name": "search",
             "description": "Search the web index. Returns titles, addresses and excerpts, best first.",
@@ -324,7 +359,8 @@ fn tools() -> Value {
                     "query": { "type": "string", "description": "What to look for. Quotes match exactly, -word excludes." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "page": { "type": "integer", "minimum": 1, "default": 1 },
-                    "site": { "type": "string", "description": "Only results from these sites, comma-separated." }
+                    "site": { "type": "string", "description": "Only results from these sites, comma-separated." },
+                    "topic": { "type": "string", "enum": topics, "description": "Only results from sites about this." }
                 },
                 "required": ["query"]
             },
@@ -340,7 +376,23 @@ fn tools() -> Value {
             },
             "annotations": { "readOnlyHint": true }
         }
-    ])
+    ]);
+    if let (true, Some(tools)) = (with_news, tools.as_array_mut()) {
+        tools.push(json!({
+            "name": "news",
+            "description": "Recent news stories from many publishers. Without a query, today's headlines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "page": { "type": "integer", "minimum": 1, "default": 1 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }));
+    }
+    tools
 }
 
 /// Only what a program needs to choose a result, to keep replies short.
@@ -398,6 +450,7 @@ mod tests {
             personalization_cache: &personalization_cache,
             rate_limiter: &rate_limiter,
             options: &options,
+            live: None,
         });
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -460,6 +513,8 @@ mod tests {
             assert!(page["result"]["content"][0]["text"].as_str().unwrap().contains("The moon causes"));
             let missing = call("tools/call", json!({ "name": "read_page", "arguments": { "url": "file:///etc/passwd" } }));
             assert_eq!(missing["result"]["isError"], true);
+            let news = call("tools/call", json!({ "name": "news", "arguments": {} }));
+            assert_eq!(news["result"]["isError"], true);
             assert_eq!(call("nonsense", json!({}))["error"]["code"], -32601);
         });
     }

@@ -39,6 +39,14 @@
       <ul id="autocomplete-list" class="suggestions" role="listbox" aria-label="Suggestions" hidden></ul>
     </div>
 
+    <div id="home-links" class="home-links" role="group" aria-label="What to search">
+      <button type="button" data-mode="news" hidden>Today's news</button>
+      <button type="button" data-mode="images" aria-pressed="false" hidden>Images</button>
+      <button type="button" data-mode="recipes" aria-pressed="false" hidden>Recipes</button>
+      <button type="button" data-mode="health" aria-pressed="false" hidden>Health</button>
+      <button type="button" data-mode="shopping" aria-pressed="false" hidden>Shopping</button>
+    </div>
+
     <nav class="head-nav" aria-label="Tools">
       <button id="history-toggle" class="icon-btn" type="button" title="History" aria-label="History" aria-expanded="false" aria-controls="history-panel">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
@@ -67,6 +75,11 @@
   <div class="tabs-bar">
     <div class="tabs" id="tabs" role="group" aria-label="What to search">
       <button class="tab" type="button" data-mode="web" aria-pressed="true">Web</button>
+      <button class="tab" type="button" data-mode="images" aria-pressed="false" hidden>Images</button>
+      <button class="tab" type="button" data-mode="news" aria-pressed="false" hidden>News</button>
+      <button class="tab" type="button" data-mode="recipes" aria-pressed="false" hidden>Recipes</button>
+      <button class="tab" type="button" data-mode="health" aria-pressed="false" hidden>Health</button>
+      <button class="tab" type="button" data-mode="shopping" aria-pressed="false" hidden>Shopping</button>
       <button class="tab" type="button" data-mode="local" aria-pressed="false" hidden>My files</button>
       <button class="tab" type="button" data-mode="tor" aria-pressed="false" hidden>Onion</button>
       <button id="filter-toggle" class="tab tab-tools" type="button" aria-expanded="false" aria-controls="filter-panel">Filters</button>
@@ -113,10 +126,13 @@
       </span>
     </div>
 
+    <div id="news-topics" class="chips" role="group" aria-label="News topics" hidden></div>
+
     <section id="results-section" aria-label="Results" hidden>
       <p id="results-stats" class="stats" aria-live="polite"></p>
       <p id="correction" class="correction" hidden>Did you mean <button id="correction-btn" type="button"></button>?</p>
       <div id="instant-answer" class="answer" role="status" hidden></div>
+      <section id="card" class="card" aria-live="polite" hidden></section>
       <div id="ai-answer" class="ai-answer" hidden>
         <button id="ai-ask" class="btn" type="button">Answer from these pages</button>
         <div id="ai-text" aria-live="polite"></div>
@@ -186,10 +202,14 @@
       <div class="copy-row"><code id="api-search"></code><button class="text-btn" type="button" data-copy="api-search">Copy</button></div>
       <h3>Read a page from the results</h3>
       <div class="copy-row"><code id="api-page"></code><button class="text-btn" type="button" data-copy="api-page">Copy</button></div>
+      <div id="api-news-part" hidden>
+        <h3>Latest news</h3>
+        <div class="copy-row"><code id="api-news"></code><button class="text-btn" type="button" data-copy="api-news">Copy</button></div>
+      </div>
       <h3>MCP server</h3>
       <p>Agents that support the Model Context Protocol can connect to this address. A key is optional there and raises the limit.</p>
       <div class="copy-row"><code id="api-mcp"></code><button class="text-btn" type="button" data-copy="api-mcp">Copy</button></div>
-      <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code> or <code>site</code> to a search. Keep keys out of public code.</p>
+      <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code>, <code>site</code> or <code>topic</code> (recipes, health, shopping) to a search. Keep keys out of public code.</p>
       <button id="api-close" class="btn" type="button">Close</button>
     </div>
   </div>

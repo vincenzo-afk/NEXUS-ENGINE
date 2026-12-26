@@ -159,6 +159,14 @@ pub struct WebCrawlConfig {
     /// unlimited (falls back to the overall `max_pages` budget only).
     #[serde(default = "default_max_pages_per_domain")]
     pub max_pages_per_domain: usize,
+    /// Stop after this many minutes and keep what was found. `0` means no
+    /// limit.
+    #[serde(default)]
+    pub max_minutes: u64,
+    /// If non-empty, pages that declare another language than these (such as
+    /// `"en"`) are not indexed. Pages that declare none are.
+    #[serde(default)]
+    pub languages: Vec<String>,
     /// Whether to fetch and expand XML sitemaps declared in `robots.txt`
     /// (or a conventional `/sitemap.xml`) for each newly seeded origin.
     /// Keep this enabled for durable crawlers that have an explicit sitemap
@@ -200,6 +208,8 @@ impl Default for WebCrawlConfig {
             allowed_domains: Vec::new(),
             max_page_size_bytes: 10 * 1024 * 1024,
             max_pages_per_domain: default_max_pages_per_domain(),
+            max_minutes: 0,
+            languages: Vec::new(),
             discover_sitemaps: true,
             discover_feeds: true,
             onion_only: false,
@@ -358,6 +368,14 @@ impl Default for AiConfig {
     }
 }
 
+/// Live news, pictures and cards: see `crate::live`. Off by default, because
+/// they send search words to other servers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveConfig {
+    pub enabled: bool,
+}
+
 /// Top-level Nexus configuration, serialized to `~/.config/nexus/config.toml`
 /// (or platform equivalent) unless a custom path is supplied.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +412,9 @@ pub struct Config {
     /// to any LLM endpoint, unless `enabled = true` and `api_key` is set.
     #[serde(default)]
     pub ai: AiConfig,
+    /// Live news, pictures and cards. Disabled by default.
+    #[serde(default)]
+    pub live: LiveConfig,
     /// Size, in entries, of the in-memory search-result cache.
     pub cache_size: usize,
     /// Number of worker threads used for crawling/indexing. `0` means "use
@@ -500,6 +521,7 @@ impl Default for Config {
             websocket: WebSocketConfig::default(),
             tor: TorProxyConfig::default(),
             ai: AiConfig::default(),
+            live: LiveConfig::default(),
             cache_size: 256,
             thread_count: 0,
             index_path: default_index_path(),
