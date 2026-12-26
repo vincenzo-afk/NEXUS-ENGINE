@@ -399,6 +399,7 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
 /// their description, one per line.
 fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
     const LOOK_AT: usize = 400;
+    // Less than for having it as the title, whatever else that adds up to.
     const BOOST: f32 = 3.0;
     if ranked.len() > LOOK_AT {
         ranked.select_nth_unstable_by(LOOK_AT, best_first);
@@ -406,10 +407,14 @@ fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
     let terms = || evaluator.terms.iter().map(|term| term.forms.as_slice());
     for result in ranked.iter_mut().take(LOOK_AT) {
         let Some(web) = result.web.filter(|_| !result.title_is_query && result.missing.is_empty()) else { continue };
-        if web.meta_description.lines().any(|name| title_is_query(&name.to_lowercase(), terms())) {
+        // "Language (logic)" is what a formal language is called in one field;
+        // it is not what "language" means.
+        let mut names = web.meta_description.lines().filter(|name| !name.contains('('));
+        if names.any(|name| title_is_query(&name.to_lowercase(), terms())) {
             result.title_is_query = true;
-            result.explanation.filename_boost *= BOOST;
-            result.explanation.final_score *= BOOST;
+            let boost = (BOOST / result.explanation.filename_boost).max(1.0);
+            result.explanation.filename_boost *= boost;
+            result.explanation.final_score *= boost;
         }
     }
 }
@@ -509,10 +514,15 @@ fn names_a_site(query: &QueryNode) -> bool {
 
 /// Keeps one site from filling the page: its best two results stand as they
 /// are, and each further one counts for less, so that nearly as good results
-/// from other sites come first. Nothing is dropped.
+/// from other sites come first. Nothing is dropped. An encyclopedia has one
+/// page per subject rather than many on the same, so it is held back less.
 fn spread_sites(ranked: &mut Vec<Ranked>, preferred: &[String]) {
     const FULL_SCORE_RESULTS: i32 = 2;
     const FURTHER_RESULT_FACTOR: f32 = 0.6;
+    const FURTHER_ARTICLE_FACTOR: f32 = 0.95;
+    // Far down the list, relevance decides again.
+    const LEAST_FACTOR: f32 = 0.1;
+    const LEAST_ARTICLE_FACTOR: f32 = 0.6;
     ranked.sort_unstable_by(best_first);
     let mut seen: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
     for result in ranked.iter_mut() {
@@ -520,10 +530,16 @@ fn spread_sites(ranked: &mut Vec<Ranked>, preferred: &[String]) {
         if preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site)) {
             continue;
         }
-        let count = seen.entry(crate::webdoc::site_of(&web.domain)).or_insert(0);
+        let site = crate::webdoc::site_of(&web.domain);
+        let count = seen.entry(site).or_insert(0);
         *count += 1;
         if *count > FULL_SCORE_RESULTS {
-            result.explanation.final_score *= FURTHER_RESULT_FACTOR.powi(*count - FULL_SCORE_RESULTS);
+            let (factor, least) = if site == "wikipedia.org" {
+                (FURTHER_ARTICLE_FACTOR, LEAST_ARTICLE_FACTOR)
+            } else {
+                (FURTHER_RESULT_FACTOR, LEAST_FACTOR)
+            };
+            result.explanation.final_score *= factor.powi(*count - FULL_SCORE_RESULTS).max(least);
         }
     }
 }

@@ -5,8 +5,6 @@ name: Articles
 # which the "Web index" workflow builds the index. The dumps are 40 GB, so this
 # runs once a month, a few files at a time.
 on:
-  push:
-    paths: ["hosted/articles.py", ".github/workflows/articles.yml"]
   schedule:
     - cron: "41 2 3 * *"
   workflow_dispatch:

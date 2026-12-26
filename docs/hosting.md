@@ -13,6 +13,7 @@ get a preview address.
 | `.github/workflows/articles.yml` | Once a month, picks the most read articles from Wikimedia's dumps and publishes them as the `articles` release |
 | `hosted/articles.py` | Reads those dumps and finds the official website of each subject in Wikidata |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
+| `hosted/sites.jsonl` | Well-known websites that Wikidata lacks or lists with another address |
 | `hosted/nexus.toml` | Crawl limits, allowed sites and ranking |
 | `hosted/build-index.sh` | Crawls, then adds the articles and official websites; fails if the index is too small |
 
@@ -73,7 +74,7 @@ Add addresses to `hosted/seeds.txt` and the domain to `allowed_domains` in `host
 mkdir /tmp/data /tmp/import
 gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/import
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
-cp hosted/*.txt /tmp
+cp hosted/*.txt hosted/sites.jsonl hosted/articles.py /tmp
 NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000
 target/release/nexus serve --public --config /tmp/nexus.toml
 ```

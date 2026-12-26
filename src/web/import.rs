@@ -107,20 +107,23 @@ pub fn import(index: &mut Index, content_cache: &ContentCache, lines: impl BufRe
     }
     pack.finish()?;
 
-    // PageRank adds up to one over all pages. The new ones get the share
-    // their number calls for, divided by weight.
+    // PageRank is a share of all pages: the average page of N has 1/N. Of the
+    // new pages the median one gets that, because a few that millions want
+    // would make an average that nearly all of them are far below.
     let total = index.web.len().max(1) as f32;
-    let weights: f32 = added.iter().filter_map(|id| index.web.get(*id)).map(|page| page.pagerank).sum();
+    let mut weights: Vec<f32> = added.iter().filter_map(|id| index.web.get(*id)).map(|page| page.pagerank).collect();
+    let middle = weights.len() / 2;
+    let median = if weights.is_empty() { 0.0 } else { *weights.select_nth_unstable_by(middle, f32::total_cmp).1 };
     let new_ones: std::collections::HashSet<_> = added.iter().copied().collect();
     let ids: Vec<_> = index.web.iter().map(|(id, _)| id).collect();
     for id in ids {
         let Some(page) = index.web.get_mut(id) else { continue };
-        page.pagerank *= if !new_ones.contains(&id) {
-            pages_before as f32 / total
-        } else if weights > 0.0 {
-            added.len() as f32 / total / weights
+        page.pagerank = if !new_ones.contains(&id) {
+            page.pagerank * pages_before as f32 / total
+        } else if median > 0.0 {
+            page.pagerank / median / total
         } else {
-            0.0
+            1.0 / total
         };
     }
     Ok(added.len())
@@ -156,8 +159,9 @@ mod tests {
         let (url, id) = first("youtube");
         assert!(url.starts_with("https://www.youtube.com") || url.starts_with("https://youtube.com"), "{url}");
         assert!(cache.load(id).unwrap().contains("American video platform"));
-        let sum: f32 = index.web.iter().map(|(_, page)| page.pagerank).sum();
-        assert!((sum - 1.0).abs() < 0.01, "{sum}");
+        let rank = |url: &str| index.web.get(index.web.id_for_url(url).unwrap()).unwrap().pagerank;
+        assert!((rank("https://a.org/3") - 1.0 / 23.0).abs() < 0.001);
+        assert!((rank("https://en.wikipedia.org/wiki/YouTube") - 50.0 / 23.0).abs() < 0.001);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

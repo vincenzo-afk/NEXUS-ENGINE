@@ -5,6 +5,8 @@
     ... | articles.py pick <count>         the most read articles of one dump
                                            file (JSON on standard input)
     articles.py merge <count> <files...>   writes articles.jsonl and sites.jsonl
+    articles.py select <count> <own sites> <folder>
+                                           what to import of those two files
 
 The article texts are from Wikipedia (CC BY-SA 4.0); official websites and
 their descriptions are from Wikidata (CC0).
@@ -115,6 +117,12 @@ def pick(count):
 
 def official_sites(items):
     """Wikidata item -> (address, description)."""
+
+    def main(address):
+        # Rather example.com than example.fr or example.com/en.
+        host = urllib.parse.urlsplit(address).netloc
+        return not host.endswith((".com", ".org")), len(address)
+
     found = {}
     for start in range(0, len(items), 300):
         values = " ".join("wd:" + item for item in items[start : start + 300])
@@ -125,8 +133,7 @@ def official_sites(items):
         data = urllib.parse.urlencode({"query": query}).encode()
         for row in csv.DictReader(io.StringIO(fetch("https://query.wikidata.org/sparql", data, "text/csv"))):
             item = row["item"].rsplit("/", 1)[-1]
-            # The shortest address is the main one rather than a translation.
-            if row["site"].startswith("http") and (item not in found or len(row["site"]) < len(found[item][0])):
+            if row["site"].startswith("http") and (item not in found or main(row["site"]) < main(found[item][0])):
                 found[item] = (row["site"], row["about"])
         time.sleep(0.5)
     return found
@@ -174,6 +181,35 @@ def merge(count, files):
     print(f"{len(articles)} articles, {len(taken)} official websites")
 
 
+def select(count, own_sites, folder):
+    """Our own list of sites, the others, and the `count` most read articles."""
+    known = set()
+    with open(own_sites, encoding="utf-8") as lines:
+        for line in lines:
+            site = json.loads(line)
+            known.update(name.lower() for name in [site["title"], *site["aliases"]])
+            sys.stdout.write(line)
+    with open(f"{folder}/sites.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            site = json.loads(line)
+            title = site["title"]
+            # Languages and events have pages on them, not a site of their own.
+            if title.lower() in known or re.search(r"^\d{4}\b|\blanguage$", title):
+                continue
+            site["text"] = site["text"].replace(".. Official website", ". Official website")
+            print(json.dumps(site, ensure_ascii=False))
+    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            found = json.loads(line)
+            # Lists of what a word can mean are no answer to anything.
+            if re.search(r"\b(refers? to|stand for|may be):", found["text"][:300]):
+                continue
+            print(line, end="")
+            count -= 1
+            if count == 0:
+                break
+
+
 if __name__ == "__main__":
     command, arguments = sys.argv[1], sys.argv[2:]
     if command == "list":
@@ -181,6 +217,9 @@ if __name__ == "__main__":
     elif command == "pick":
         sys.stdout.reconfigure(encoding="utf-8")
         pick(int(arguments[0]))
+    elif command == "select":
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        select(int(arguments[0]), arguments[1], arguments[2])
     elif command == "merge":
         merge(int(arguments[0]), arguments[1:])
     else:

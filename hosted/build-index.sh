@@ -16,7 +16,7 @@ nexus=${NEXUS_BIN:-nexus}
 
 # Official websites and the most read encyclopedia articles, most read first.
 # After `pagerank`, which would overwrite how sought after they are.
-{ cat "$import/sites.jsonl"; head -n "$articles" "$import/articles.jsonl"; } |
+python3 "$hosted/articles.py" select "$articles" "$hosted/sites.jsonl" "$import" |
     "$nexus" import --config "$hosted/nexus.toml" -
 
 # Without a useful index, fail: the previous deployment then stays online.
