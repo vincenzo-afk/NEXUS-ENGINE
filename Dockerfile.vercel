@@ -5,17 +5,21 @@ WORKDIR /src
 # Dependencies first: this layer is reused until Cargo.toml or Cargo.lock change.
 COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
-    && cargo build --release --locked --bin nexus \
-    && rm -r src target/release/deps/*nexus* target/release/.fingerprint/nexus-*
+    && cargo build --release --locked --bin nexus
 COPY src src
 COPY frontend frontend
-RUN cargo build --release --locked --bin nexus
+# Newer than the placeholders above, or Cargo would see nothing to rebuild.
+RUN touch src/main.rs src/lib.rs && cargo build --release --locked --bin nexus
 
 # Containers keep nothing between requests, so the index is part of the image.
 # The "Web index" workflow on GitHub builds it.
 FROM debian:bookworm-slim AS index
 ADD https://github.com/vincenzo-afk/NEXUS-ENGINE/releases/download/web-index/web-index.tar.gz /tmp/
 RUN mkdir /data && tar -xzf /tmp/web-index.tar.gz -C /data && test -s /data/index.nxi
+COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
+COPY hosted/nexus.toml /hosted/nexus.toml
+# Fails the build, and so keeps the site as it is, if the index is unreadable.
+RUN nexus stats --config /hosted/nexus.toml
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
