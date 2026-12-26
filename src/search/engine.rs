@@ -4,7 +4,7 @@
 use log::info;
 use serde::{Deserialize, Serialize};
 
-use super::matching::{Evaluator, MatchSet, OptionalWord};
+use super::matching::{Evaluator, MatchSet, OptionalWord, WordOrder};
 use crate::document::{DocId, DocumentMetadata};
 use crate::index::Index;
 use crate::query::QueryNode;
@@ -333,6 +333,9 @@ fn search_with_personalization(
         if config.partial_matches { evaluator.evaluate_loosely(query) } else { evaluator.evaluate(query) };
 
     let mut ranked = rank(index, query, config, &evaluator, &matches, clicks, mode, ctx, now_unix);
+    if let Some(order) = evaluator.word_order(query) {
+        favour_word_order(&mut ranked, &order);
+    }
     if mode == SearchMode::Both {
         dedupe_hybrid_cross_source(index, &mut ranked, config.hybrid_dedup_min_similarity);
         apply_hybrid_ranker(&mut ranked, config);
@@ -370,6 +373,21 @@ fn search_with_personalization(
         instant_answer: None,
         #[cfg(not(target_family = "wasm"))]
         federated_results: None,
+    }
+}
+
+/// Raises documents that have the words of the query side by side. Only looks
+/// at the best ones, as reading positions for every match would be slow.
+fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
+    const LOOK_AT: usize = 60;
+    const BOOST: f32 = 0.5;
+    if ranked.len() > LOOK_AT {
+        ranked.select_nth_unstable_by(LOOK_AT, best_first);
+    }
+    for result in ranked.iter_mut().take(LOOK_AT) {
+        let boost = 1.0 + BOOST * order.kept_by(result.doc_id);
+        result.explanation.exact_match_boost *= boost;
+        result.explanation.final_score *= boost;
     }
 }
 
@@ -976,6 +994,16 @@ mod tests {
         assert_eq!(find(&config, &ast), [bell, ("Telephone".to_string(), vec!["invented".to_string()])]);
         let filtered = crate::query::parse("invented telephone site:c.org").unwrap();
         assert!(find(&config, &filtered).is_empty());
+    }
+
+    #[test]
+    fn words_side_by_side_beat_scattered_ones() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/1", "One", "capital was raised in many cities and india was one of them");
+        index_web(&mut index, "https://b.org/2", "Two", "delhi is a very large city and since long the capital of india");
+        let found = parse_and_search(&index, "capital of india", SearchMode::Web).results;
+        assert_eq!(found[0].file_name, "Two");
+        assert!(found[0].score > found[1].score * 1.4);
     }
 
     #[test]

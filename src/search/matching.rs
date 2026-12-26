@@ -83,6 +83,40 @@ pub(super) struct QueryTerm<'a> {
     pub document_frequency: usize,
 }
 
+/// The words of a query in the order they were typed, for finding pages
+/// that have them side by side.
+pub(super) struct WordOrder<'a> {
+    /// Each indexed word's place in the query and the postings of its forms.
+    words: Vec<(u32, Vec<&'a PostingList>)>,
+}
+
+impl WordOrder<'_> {
+    /// How many neighbouring words of the query are neighbours in the
+    /// document too, from `0.0` to `1.0`. Words that are not indexed still
+    /// take up a place: "capital of india" is `capital`, anything, `india`.
+    pub fn kept_by(&self, doc_id: DocId) -> f32 {
+        let positions: Vec<Vec<&[u32]>> = self
+            .words
+            .iter()
+            .map(|(_, lists)| {
+                let found = lists.iter().filter_map(|list| {
+                    Some(list.positions(list.doc_ids().binary_search(&doc_id).ok()?))
+                });
+                found.collect()
+            })
+            .collect();
+        let kept = (1..self.words.len()).filter(|&i| {
+            let distance = self.words[i].0 - self.words[i - 1].0;
+            positions[i - 1].iter().any(|before| {
+                before.iter().any(|position| {
+                    positions[i].iter().any(|after| after.binary_search(&(position + distance)).is_ok())
+                })
+            })
+        });
+        kept.count() as f32 / (self.words.len() - 1) as f32
+    }
+}
+
 /// A word of a query that [`Evaluator::evaluate_loosely`] did not insist on.
 pub(super) struct OptionalWord<'a> {
     pub text: &'a str,
@@ -156,6 +190,26 @@ impl<'a> Evaluator<'a> {
             };
         }
         found
+    }
+
+    /// `None` if the query has fewer than two plain words.
+    pub fn word_order(&mut self, node: &'a QueryNode) -> Option<WordOrder<'a>> {
+        let mut clauses = Vec::new();
+        flatten(node, &mut clauses);
+        let mut words = Vec::new();
+        let typed = clauses.iter().filter_map(|clause| match clause {
+            QueryNode::Term(word) => Some(word),
+            _ => None,
+        });
+        for (place, word) in typed.enumerate() {
+            if is_unindexable(word) || is_question_word(word) {
+                continue;
+            }
+            if let Some((_, lists)) = self.word(word) {
+                words.push((place as u32, lists));
+            }
+        }
+        (words.len() > 1).then_some(WordOrder { words })
     }
 
     fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {

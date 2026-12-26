@@ -121,7 +121,7 @@ impl ScoreExplanation {
         push(
             "Exact phrase match",
             self.exact_match_boost,
-            "Your search terms matched as an exact, contiguous phrase rather than scattered individual words.".to_string(),
+            "Your search terms appear next to each other, in the order you typed them, rather than scattered.".to_string(),
         );
         if self.recency_boost > 1.0 {
             push(
