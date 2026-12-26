@@ -6,15 +6,18 @@ get a preview address.
 
 | File | Purpose |
 | --- | --- |
-| `Dockerfile.vercel` | Compiles Nexus, builds the index, and packs both into one image |
+| `Dockerfile.vercel` | Compiles Nexus and packs it with the index into one image |
+| `.github/workflows/web-index.yml` | Builds the index and publishes it as the `web-index` release |
 | `hosted/topics.txt` | Encyclopedia articles on everyday subjects, one address per line |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
 | `hosted/nexus.toml` | Crawl limits, allowed sites and ranking |
 | `hosted/build-index.sh` | Runs the crawl; fails if fewer than 300 pages were indexed |
 
-The server keeps nothing between requests, so the index is part of the image and
-is rebuilt when the program or one of the `hosted/` files changes. If the crawl
-or the build fails, the version already online stays online.
+The server keeps nothing between requests, so the index is part of the image. It
+is built separately, because a crawl takes much longer than a deployment should:
+the workflow runs when a file in `hosted/` changes, or when started by hand from
+the Actions tab, and the next deployment uses its result. If a crawl or a
+deployment fails, the site stays as it was.
 
 ## Public mode
 

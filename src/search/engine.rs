@@ -367,6 +367,18 @@ fn search_with_personalization(
     }
 }
 
+/// Whether a lowercase page title consists of exactly the query's words, not
+/// counting a site name after a separator ("language - wikipedia").
+fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q str> + Clone) -> bool {
+    let subject = [" - ", " | ", " — ", " – ", " · "]
+        .iter()
+        .filter_map(|separator| title.find(separator))
+        .min()
+        .map_or(title, |end| &title[..end]);
+    let words = subject.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    words.clone().count() == terms.len() && words.clone().all(|word| terms.clone().any(|term| term == word))
+}
+
 /// Whether the query asks for particular sites. Such a search is meant to
 /// return as much from them as it can.
 fn names_a_site(query: &QueryNode) -> bool {
@@ -515,6 +527,7 @@ fn rank<'a>(
             metadata,
             web,
             bm25,
+            title_is_query: filename_match && title_is_query(name, evaluator.terms.iter().map(|term| term.text)),
             filename_match,
             exact_phrase_match: m.exact_phrase,
             url_match,
@@ -827,6 +840,16 @@ mod tests {
         let ast = crate::query::parse(query).unwrap();
         let config = crate::config::RankingConfig::default();
         search(index, &ast, &config, 0, 50, None, mode, None)
+    }
+
+    #[test]
+    fn title_is_query_ignores_site_names_and_word_order() {
+        let is = |title, terms: &[&'static str]| title_is_query(title, terms.iter().copied());
+        assert!(is("language - wikipedia", &["language"]));
+        assert!(is("rust (programming language) | docs", &["language", "programming", "rust"]));
+        assert!(!is("english language - wikipedia", &["language"]));
+        assert!(!is("languages", &["language"]));
+        assert!(!is("language", &["english", "language"]));
     }
 
     #[test]

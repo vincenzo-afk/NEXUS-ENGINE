@@ -1,0 +1,65 @@
+name: Web index
+
+# Crawls the pages the hosted site searches. On main the result is published as
+# the "web-index" release, which the next deployment picks up; on a pull
+# request it is only built and kept as an artifact.
+on:
+  push:
+    branches: [main]
+    paths: ["hosted/**", ".github/workflows/web-index.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["hosted/**", ".github/workflows/web-index.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-index-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crawl:
+    name: Crawl
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked --bin nexus
+      - name: Crawl
+        run: |
+          sudo install -d -o "$USER" /data
+          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data
+          tar -czf web-index.tar.gz -C /data index.nxi pages
+          ls -l web-index.tar.gz
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-index
+          path: web-index.tar.gz
+
+  publish:
+    name: Publish
+    needs: crawl
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the result
+        uses: actions/download-artifact@v4
+        with:
+          name: web-index
+      - name: Publish as a release
+        run: |
+          gh release view web-index >/dev/null 2>&1 || gh release create web-index --latest=false \
+            --title "Web index" --notes "The pages the hosted site searches. Built by the Web index workflow."
+          gh release upload web-index web-index.tar.gz --clobber

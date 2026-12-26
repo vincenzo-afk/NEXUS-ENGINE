@@ -12,14 +12,13 @@ COPY frontend frontend
 RUN cargo build --release --locked --bin nexus
 
 # Containers keep nothing between requests, so the index is part of the image.
+# The "Web index" workflow on GitHub builds it.
 FROM debian:bookworm-slim AS index
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
-COPY hosted /hosted
-RUN mkdir /data && sh /hosted/build-index.sh /hosted /data
+ADD https://github.com/vincenzo-afk/NEXUS-ENGINE/releases/download/web-index/web-index.tar.gz /tmp/
+RUN mkdir /data && tar -xzf /tmp/web-index.tar.gz -C /data && test -s /data/index.nxi
 
 FROM debian:bookworm-slim
-COPY --from=index /usr/local/bin/nexus /usr/local/bin/nexus
+COPY --from=build /src/target/release/nexus /usr/local/bin/nexus
 COPY --from=index /data /data
 COPY hosted/nexus.toml /hosted/nexus.toml
 USER nobody

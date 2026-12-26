@@ -22,6 +22,10 @@ use crate::webdoc::WebPageMeta;
 use serde::Serialize;
 use std::collections::HashMap;
 
+/// Extra weight for a page that is about exactly what was asked: "Language"
+/// before "English language" when searching for language.
+const TITLE_IS_QUERY_BOOST: f32 = 2.0;
+
 /// How much higher a site ranks when the person searching prefers it: enough
 /// to lead among pages that match about as well, not to put a page that
 /// barely mentions the words above one that is about them.
@@ -241,6 +245,7 @@ pub fn score_document(
         metadata,
         web: index.web.get(doc_id),
         bm25,
+        title_is_query: false,
         filename_match: match_info.filename_match,
         exact_phrase_match: match_info.exact_phrase_match,
         url_match: match_info.url_match,
@@ -258,6 +263,8 @@ pub struct Candidate<'a> {
     /// Sum of [`Scorer::term_score`] over the matched terms.
     pub bm25: f32,
     /// See the [`MatchInfo`] fields of the same names.
+    /// The title is the query, word for word, apart from a site name.
+    pub title_is_query: bool,
     pub filename_match: bool,
     pub exact_phrase_match: bool,
     pub url_match: bool,
@@ -330,7 +337,9 @@ impl<'a> Scorer<'a> {
                 }
             }
             pagerank_boost =
-                1.0 + config.pagerank_weight * (web.pagerank * self.total_documents).max(0.0);
+                // The logarithm lets being linked help without letting it
+                // decide: every page of a site links to its imprint.
+                1.0 + config.pagerank_weight * (web.pagerank * self.total_documents).max(0.0).ln_1p();
             if config.spam_domains.contains(&web.domain) {
                 domain_quality_boost = config.spam_domain_penalty;
             } else if config.trusted_domains.contains(&web.domain) {
@@ -349,7 +358,8 @@ impl<'a> Scorer<'a> {
 
         let mut explanation = ScoreExplanation {
             bm25_score: candidate.bm25,
-            filename_boost: when(candidate.filename_match, config.filename_boost),
+            filename_boost: when(candidate.filename_match, config.filename_boost)
+                * when(candidate.title_is_query, TITLE_IS_QUERY_BOOST),
             exact_match_boost: when(candidate.exact_phrase_match, config.exact_match_boost),
             recency_boost: recency_multiplier(
                 candidate.metadata.modified_unix,
