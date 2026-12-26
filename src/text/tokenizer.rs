@@ -43,7 +43,7 @@ pub fn words(text: &str) -> Words<'_> {
     if text.is_ascii() {
         Words::Ascii { text, at: 0 }
     } else {
-        Words::Unicode(text.unicode_word_indices())
+        Words::Unicode { text, inner: text.unicode_word_indices() }
     }
 }
 
@@ -52,17 +52,31 @@ pub enum Words<'a> {
     #[doc(hidden)]
     Ascii { text: &'a str, at: usize },
     #[doc(hidden)]
-    Unicode(unicode_segmentation::UnicodeWordIndices<'a>),
+    Unicode { text: &'a str, inner: unicode_segmentation::UnicodeWordIndices<'a> },
 }
 
 impl<'a> Iterator for Words<'a> {
     type Item = (usize, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Words::Ascii { text, at } => next_ascii_word(text, at),
-            Words::Unicode(inner) => inner.find(|(_, word)| is_word_like(word)),
-        }
+        let (text, (start, word)) = match self {
+            Words::Ascii { text, at } => (*text, next_ascii_word(text, at)?),
+            Words::Unicode { text, inner } => (*text, inner.find(|(_, word)| is_word_like(word))?),
+        };
+        Some((start, with_symbols(text, start, word)))
+    }
+}
+
+/// `word`, or all of "c++", "c#" and the like, whose signs tell them from "c".
+fn with_symbols<'a>(text: &'a str, start: usize, word: &'a str) -> &'a str {
+    if word.len() != 1 || !word.as_bytes()[0].is_ascii_alphabetic() {
+        return word;
+    }
+    let rest = &text[start + 1..];
+    let ends = |after: &str| !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '+' | '#' | '_'));
+    match ["++", "#"].iter().find(|signs| rest.strip_prefix(**signs).is_some_and(ends)) {
+        Some(signs) => &text[start..start + 1 + signs.len()],
+        None => word,
     }
 }
 
@@ -166,18 +180,24 @@ mod tests {
     #[test]
     fn ascii_fast_path_agrees_with_unicode_segmentation() {
         use rand::{Rng, SeedableRng};
-        const ALPHABET: &[u8] = b"abzAZ0193__..''::,,;;--  \t\n\r\"/@#*+(\x0b\x1c";
+        const ALPHABET: &[u8] = b"abzAZ0193__..''::,,;;--++##  \t\n\r\"/@#*+(\x0b\x1c";
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         for _ in 0..50_000 {
             let len = rng.gen_range(0..24);
             let text: String = (0..len)
                 .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
                 .collect();
-            let expected: Vec<(usize, &str)> = text
-                .unicode_word_indices()
-                .filter(|(_, word)| is_word_like(word))
-                .collect();
+            let expected: Vec<(usize, &str)> =
+                Words::Unicode { text: &text, inner: text.unicode_word_indices() }.collect();
             assert_eq!(words(&text).collect::<Vec<_>>(), expected, "input: {text:?}");
         }
+    }
+
+    #[test]
+    fn languages_named_with_signs_are_words_of_their_own() {
+        let of = |text: &'static str| words(text).map(|(_, word)| word).collect::<Vec<_>>();
+        assert_eq!(of("c++ vs c#, f# or c"), ["c++", "vs", "c#", "f#", "or", "c"]);
+        assert_eq!(of("naïve c++."), ["naïve", "c++"]);
+        assert_eq!(of("a+b c#x abc++"), ["a", "b", "c", "x", "abc"]);
     }
 }

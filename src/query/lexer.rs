@@ -49,8 +49,16 @@ pub fn lex(input: &str) -> Vec<QueryToken> {
             while j < chars.len() && chars[j] != '"' {
                 j += 1;
             }
-            let phrase: String = chars[start..j.min(chars.len())].iter().collect();
-            tokens.push(QueryToken::Phrase(phrase));
+            // A quote that is never closed was most likely not meant: the
+            // words after it count as if it were not there.
+            if j == chars.len() {
+                i = start;
+                continue;
+            }
+            let phrase: String = chars[start..j].iter().collect();
+            if phrase.chars().any(char::is_alphanumeric) {
+                tokens.push(QueryToken::Phrase(phrase));
+            }
             i = j + 1;
             continue;
         }
@@ -78,7 +86,8 @@ pub fn lex(input: &str) -> Vec<QueryToken> {
 /// type it represents: a keyword, filter, comparison filter, fuzzy term, or
 /// plain word.
 fn classify_word(raw: &str) -> QueryToken {
-    match raw.to_uppercase().as_str() {
+    // Only in capitals: "to be or not to be" are six words.
+    match raw {
         "AND" => return QueryToken::And,
         "OR" => return QueryToken::Or,
         "NOT" => return QueryToken::Not,
@@ -214,5 +223,14 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn small_words_and_stray_quotes_are_not_syntax() {
+        let words = |text: &str| -> Vec<QueryToken> { text.split(' ').map(|w| QueryToken::Word(w.into())).collect() };
+        assert_eq!(lex("to be or not to be"), words("to be or not to be"));
+        assert_eq!(lex("\"memory leak"), words("memory leak"));
+        assert_eq!(lex("\"\" memory"), words("memory"));
+        assert_eq!(lex("\"a b\" \"c"), vec![QueryToken::Phrase("a b".into()), QueryToken::Word("c".into())]);
     }
 }

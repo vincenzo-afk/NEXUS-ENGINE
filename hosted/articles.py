@@ -10,7 +10,8 @@
     articles.py health                     health topics from MedlinePlus
     articles.py select <count> <own sites> <folder>
                                            what to import: the files above,
-                                           with cookbook.jsonl and health.jsonl
+                                           with cookbook.jsonl, health.jsonl and
+                                           hindi.jsonl (picked articles)
 
 The article texts are from Wikipedia (CC BY-SA 4.0); official websites and
 their descriptions are from Wikidata (CC0). Recipes are from the Wikibooks
@@ -254,6 +255,13 @@ def select(count, own_sites, folder):
         with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
             for line in lines:
                 print(json.dumps({**json.loads(line), "weight": middle}, ensure_ascii=False))
+    # Each encyclopedia counts its own readers only, so bring them in line.
+    with open(f"{folder}/hindi.jsonl", encoding="utf-8") as lines:
+        hindi = sorted((json.loads(line) for line in lines), key=lambda found: -found["weight"])
+    scale = middle / hindi[len(hindi) // 2]["weight"]
+    for found in hindi:
+        found.pop("item", None)
+        print(json.dumps({**found, "weight": found["weight"] * scale}, ensure_ascii=False))
     with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
         for line in lines:
             found = json.loads(line)

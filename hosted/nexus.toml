@@ -53,8 +53,8 @@ safety_block_threshold = 0.6000000238418579
 
 [web_crawl]
 user_agent = "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"
-max_pages = 4500
-max_minutes = 50
+max_pages = 6000
+max_minutes = 65
 languages = ["en"]
 max_depth = 2
 default_delay_millis = 1000
@@ -70,6 +70,9 @@ allowed_domains = [
     "docs.rs",
     "developer.mozilla.org",
     "docs.python.org",
+    "peps.python.org",
+    "learn.microsoft.com",
+    "isocpp.org",
     "go.dev",
     "nodejs.org",
     "react.dev",
@@ -144,7 +147,7 @@ allowed_domains = [
     "ifixit.com",
 ]
 max_page_size_bytes = 4194304
-max_pages_per_domain = 60
+max_pages_per_domain = 80
 discover_sitemaps = false
 discover_feeds = false
 onion_only = false

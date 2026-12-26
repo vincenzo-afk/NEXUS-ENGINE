@@ -16,6 +16,19 @@ https://docs.rs/serde/latest/serde/
 https://developer.mozilla.org/en-US/docs/Web/HTTP
 https://developer.mozilla.org/en-US/docs/Web/JavaScript
 https://docs.python.org/3/tutorial/
+https://docs.python.org/3/library/asyncio-task.html
+https://docs.python.org/3/library/asyncio-exceptions.html
+https://docs.python.org/3/library/exceptions.html
+https://docs.python.org/3/library/functions.html
+https://docs.python.org/3/library/functools.html
+https://docs.python.org/3/library/stdtypes.html
+https://docs.python.org/3/library/tracemalloc.html
+https://docs.python.org/3/library/gc.html
+https://docs.python.org/3/reference/compound_stmts.html
+https://docs.python.org/3/glossary.html
+https://peps.python.org/pep-0318/
+https://learn.microsoft.com/en-us/dotnet/csharp/tour-of-csharp/
+https://isocpp.org/get-started
 https://go.dev/doc/
 https://nodejs.org/en/learn
 https://react.dev/learn
@@ -79,6 +92,7 @@ https://www.flipkart.com/
 https://www.target.com/
 https://www.bestbuy.com/
 https://www.ikea.com/in/en/
+https://www.ikea.com/in/en/cat/sofas-fu003/
 https://www.apple.com/shop/buy-iphone
 https://www.samsung.com/in/smartphones/
 https://www.oneplus.in/

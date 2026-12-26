@@ -74,6 +74,9 @@ pub struct Article {
     pub published: i64,
     /// Whether every word searched for is in the headline.
     pub in_title: bool,
+    /// The same story at other publishers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Report>,
     #[serde(skip)]
     topic: &'static str,
     /// Lowercase words of the headline and of the description.
@@ -84,6 +87,14 @@ pub struct Article {
     /// How many other publishers report the same.
     #[serde(skip)]
     also_reported: usize,
+}
+
+/// Another publisher's version of a story.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub source: &'static str,
+    pub title: String,
+    pub url: String,
 }
 
 /// Some of the stories found.
@@ -164,6 +175,7 @@ fn read(source: &'static str, topic: &'static str, xml: &str) -> Vec<Article> {
                 excerpt,
                 published,
                 in_title: false,
+                also: Vec::new(),
                 topic,
                 also_reported: 0,
             })
@@ -253,7 +265,8 @@ impl Issue {
             })
             .collect();
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let articles = mix(found.into_iter().map(|(_, article)| article).collect(), asked.is_empty());
+        let articles = group(found.into_iter().map(|(_, article)| article).collect());
+        let articles = mix(articles, asked.is_empty());
         Page {
             total: articles.len(),
             topics: &TOPICS,
@@ -285,6 +298,33 @@ fn count_reports(articles: &mut [Article]) {
     for (article, count) in articles.iter_mut().zip(counts) {
         article.also_reported = count;
     }
+}
+
+/// Puts reports of the same story by other publishers under the first one.
+/// Only looks at those near the top, as every pair has to be compared.
+fn group(mut articles: Vec<Article>) -> Vec<Article> {
+    const COMPARED: usize = 300;
+    const DAYS_APART: i64 = 2;
+    let rest = articles.split_off(articles.len().min(COMPARED));
+    let mut stories: Vec<Article> = Vec::with_capacity(articles.len() + rest.len());
+    for article in articles {
+        let same_story = |story: &&mut Article| {
+            let shared = story.title_words.intersection(&article.title_words).count();
+            shared >= 4
+                && shared * 2 >= story.title_words.len().min(article.title_words.len())
+                && (story.published - article.published).abs() < DAYS_APART * 86400
+        };
+        match stories.iter_mut().find(same_story) {
+            Some(story) => {
+                if story.source != article.source && story.also.iter().all(|other| other.source != article.source) {
+                    story.also.push(Report { source: article.source, title: article.title, url: article.url });
+                }
+            }
+            None => stories.push(article),
+        }
+    }
+    stories.extend(rest);
+    stories
 }
 
 /// Keeps the order, but puts at most two stories of a publisher in any ten,
@@ -385,5 +425,21 @@ mod tests {
         let page = Issue::new(stories, NOW).find("", None, 0, 5, NOW);
         assert_eq!(page.articles.iter().filter(|article| article.source == "A").count(), 2);
         assert_eq!(page.total, 9);
+    }
+
+    #[test]
+    fn the_same_story_is_listed_once_with_its_other_reports() {
+        let issue = Issue::new(
+            vec![
+                story("A", "Mine blast in Meghalaya kills nine workers", 1),
+                story("B", "Nine workers killed as blast hits Meghalaya mine", 2),
+                story("C", "Meghalaya names new chief secretary", 1),
+            ],
+            NOW,
+        );
+        let page = issue.find("meghalaya", None, 0, 10, NOW);
+        assert_eq!(page.total, 2, "{page:?}");
+        let blast = page.articles.iter().find(|article| article.title.contains("blast")).unwrap();
+        assert_eq!(blast.also.len(), 1);
     }
 }

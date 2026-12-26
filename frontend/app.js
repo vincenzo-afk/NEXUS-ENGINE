@@ -340,6 +340,8 @@
     renderPages();
     if (!state.results.length && !answer) renderEmpty();
 
+    $('corrected').hidden = !data.corrected_to;
+    $('corrected-to').textContent = data.corrected_to || '';
     $('correction').hidden = !data.did_you_mean;
     $('correction-btn').textContent = data.did_you_mean || '';
     const related = data.related || [];
@@ -357,7 +359,7 @@
 
   /* ---------- News, pictures and cards ---------- */
   function hideExtras() {
-    for (const id of ['instant-answer', 'summary', 'card', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
+    for (const id of ['instant-answer', 'summary', 'card', 'corrected', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
     $('export-csv-btn').hidden = $('export-json-btn').hidden = true;
   }
 
@@ -390,6 +392,16 @@
     link.append(from, make('h2', 'result-title', story.title));
     item.append(link);
     if (story.excerpt) item.append(make('p', 'result-snippet', story.excerpt));
+    if (story.also) {
+      const also = make('p', 'story-also', 'Also: ');
+      story.also.slice(0, 4).forEach((report, i) => {
+        const other = outsideLink('', report.url);
+        other.textContent = report.source;
+        other.title = report.title;
+        also.append(i ? ', ' : '', other);
+      });
+      item.append(also);
+    }
     return item;
   }
 
