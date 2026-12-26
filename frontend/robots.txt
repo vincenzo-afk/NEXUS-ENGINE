@@ -1,0 +1,11 @@
+# The page itself may be listed. Searches may not: there is no end to them.
+User-agent: *
+Disallow: /search
+Disallow: /suggest
+Disallow: /news
+Disallow: /images
+Disallow: /card
+Disallow: /ask
+Disallow: /view
+Disallow: /api/
+Disallow: /mcp

@@ -166,6 +166,8 @@
   <footer class="foot">
     <span>No tracking. No ads.</span>
     <span>
+      <button id="settings-open" class="text-btn" type="button">Settings</button>
+      <button id="privacy-open" class="text-btn" type="button">Privacy</button>
       <button id="api-open" class="text-btn" type="button" hidden>API for AI agents</button>
       <button id="whats-new-open" class="text-btn" type="button">What's new</button>
       <button id="shortcuts-open" class="text-btn" type="button">Keyboard shortcuts</button>
@@ -212,6 +214,59 @@
       <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code>, <code>site</code> or <code>topic</code> (recipes, health, shopping) to a search. Keep keys out of public code.</p>
       <button id="api-close" class="btn" type="button">Close</button>
     </div>
+  </div>
+
+  <div id="settings" class="modal" role="dialog" aria-modal="true" aria-label="Settings" hidden>
+    <div class="modal-box">
+      <h2>Settings</h2>
+      <div class="settings">
+        <label>Open results in a new tab <input id="set-new-tab" type="checkbox"></label>
+        <label>Show news in web results <input id="set-news" type="checkbox"></label>
+        <label>Temperature
+          <select id="set-units">
+            <option value="">Automatic</option>
+            <option value="c">°C</option>
+            <option value="f">°F</option>
+          </select>
+        </label>
+      </div>
+      <p>Settings stay in this browser.</p>
+      <button id="settings-close" class="btn" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="privacy" class="modal" role="dialog" aria-modal="true" aria-label="Privacy" hidden>
+    <div class="modal-box">
+      <h2>Privacy</h2>
+      <ul class="plain-list">
+        <li>No account, no cookies, no ads and no tracking.</li>
+        <li>History, saved searches and settings stay in this browser.</li>
+        <li>Your searches reach this server, which does not link them to you. The company hosting it may keep request logs.</li>
+        <li>Pictures, weather, exchange rates and definitions come from other services. This server asks them, so they do not see you. Only the pictures themselves load from Wikimedia directly.</li>
+      </ul>
+      <p><a href="https://github.com/vincenzo-afk/NEXUS-ENGINE/blob/main/PRIVACY.md" rel="noopener noreferrer">Full privacy policy</a></p>
+      <button id="privacy-close" class="btn" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="viewer" class="modal viewer" role="dialog" aria-modal="true" aria-label="Picture" hidden>
+    <button id="viewer-previous" class="icon-btn" type="button" aria-label="Previous picture">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+    </button>
+    <figure>
+      <img id="viewer-image" alt="">
+      <figcaption>
+        <b id="viewer-title"></b>
+        <span id="viewer-by"></span>
+        <a id="viewer-page" class="btn" rel="noopener noreferrer">Source and licence</a>
+      </figcaption>
+    </figure>
+    <button id="viewer-next" class="icon-btn" type="button" aria-label="Next picture">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+    </button>
+    <button id="viewer-close" class="icon-btn" type="button" aria-label="Close">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
   </div>
 
   <div id="my-sites" class="modal" role="dialog" aria-modal="true" aria-label="Preferred and blocked sites" hidden>
