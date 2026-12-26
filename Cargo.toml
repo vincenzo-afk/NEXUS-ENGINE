@@ -57,7 +57,7 @@ urlencoding = "2"
 pdf-extract = "0.7"
 
 # Local extractors (this pass)
-zip = { version = "1.1", default-features = false, features = ["deflate"] } # docx/xlsx/pptx (OOXML) and generic archive listing
+zip = { version = "9.0", default-features = false, features = ["deflate"] } # docx/xlsx/pptx (OOXML) and generic archive listing
 roxmltree = "0.19"          # OOXML part parsing (docx/xlsx/pptx are zipped XML)
 rusqlite = { version = "0.31", optional = true, features = ["bundled"] } # SQLite note stores + browser-history reading
 mail-parser = "0.9"         # .eml / MIME email parsing
