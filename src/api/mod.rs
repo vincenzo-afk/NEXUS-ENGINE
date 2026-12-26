@@ -205,6 +205,8 @@ struct ApiResponse {
     local_count: usize,
     /// Of `total`, how many are web results.
     web_count: usize,
+    /// Of `total`, how many contain every word of the query.
+    complete_count: usize,
     took_ms: f64,
     results: Vec<ApiResult>,
     #[serde(rename = "hasMore")]
@@ -228,6 +230,10 @@ struct ApiResponse {
     /// The query with misspelled words corrected, if any were.
     #[serde(skip_serializing_if = "Option::is_none")]
     did_you_mean: Option<String>,
+    /// The corrected query that `results` are for, if nothing had all the
+    /// words as they were typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrected_to: Option<String>,
     /// Narrower searches suggested by what the best results are about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<String>,
@@ -802,6 +808,7 @@ fn handle_request(
             rate_limiter,
             options,
             live,
+            suggesters,
         };
         let (path, query) = (path.to_string(), query.to_string());
         return service.respond(request, &path, &query, &client);
@@ -1116,27 +1123,27 @@ fn handle_request(
             };
 
             let _span = crate::observability::Span::start(metrics.histogram("search_latency_ms"));
-            let response = run_search(
-                index,
-                content_cache,
-                ranking,
-                &config.ai,
-                personalization_cache,
-                &q,
-                offset,
-                limit,
-                &params,
-            );
+            let mode =
+                params.get("mode").map(|mode| search::SearchMode::from_query_param(mode)).unwrap_or_default();
+            let response = correcting_typos(&q, suggesters.for_mode(index, mode), |q| {
+                run_search(
+                    index,
+                    content_cache,
+                    ranking,
+                    &config.ai,
+                    personalization_cache,
+                    q,
+                    offset,
+                    limit,
+                    &params,
+                )
+            });
             let mut http_response = match response {
                 Ok(mut body) => {
                     if offset == 0 {
-                        let mode = params
-                            .get("mode")
-                            .map(|mode| search::SearchMode::from_query_param(mode))
-                            .unwrap_or_default();
-                        body.did_you_mean = suggesters.for_mode(index, mode).correct(&q);
-                        let subjects = suggesters.for_mode(index, mode).continuations(&q, 3);
-                        body.related = related_searches(&q, &body.results, subjects);
+                        let searched = body.corrected_to.as_deref().unwrap_or(&q);
+                        let subjects = suggesters.for_mode(index, mode).continuations(searched, 3);
+                        body.related = related_searches(searched, &body.results, subjects);
                         body.card = live.is_some() && crate::live::cards::parse(&q).is_some();
                     }
                     let serialized = serde_json::to_string(&body).unwrap_or_default();
@@ -1397,6 +1404,26 @@ fn answer_live(
     )
 }
 
+/// Runs a search with `run`, and if no page has all the words as typed but the
+/// query has a typo, the corrected search instead.
+fn correcting_typos(
+    query: &str,
+    words: &crate::autocomplete::Autocomplete,
+    run: impl Fn(&str) -> Result<ApiResponse>,
+) -> Result<ApiResponse> {
+    let mut found = run(query)?;
+    let Some(correct) = words.correct(query) else { return Ok(found) };
+    if found.complete_count == 0 {
+        if let Some(mut better) = run(&correct).ok().filter(|better| better.total > 0) {
+            better.query = query.to_string();
+            better.corrected_to = Some(correct);
+            return Ok(better);
+        }
+    }
+    found.did_you_mean = Some(correct);
+    Ok(found)
+}
+
 fn run_search(
     index: &Index,
     content_cache: &ContentCache,
@@ -1410,6 +1437,17 @@ fn run_search(
 ) -> Result<ApiResponse> {
     let started = std::time::Instant::now();
     let ast = crate::query::parse(query_str)?;
+    // Nearly every page there is would be no answer.
+    let only_excludes = match &ast {
+        QueryNode::Not(_) => true,
+        QueryNode::And(parts) => parts.iter().all(|part| matches!(part, QueryNode::Not(_))),
+        _ => false,
+    };
+    if only_excludes {
+        return Err(crate::error::NexusError::Other(
+            "this only says what to leave out; add a word to search for".to_string(),
+        ));
+    }
 
     // Served from `personalization_cache` rather than re-read from disk
     // on every request — see that type's doc comment for the tradeoff.
@@ -1481,6 +1519,7 @@ fn run_search(
     );
     let mut results = outcome.results;
     let (total, local_count, web_count) = (outcome.total, outcome.local_count, outcome.web_count);
+    let complete_count = outcome.complete_count;
     let took_ms_pre_rerank = started.elapsed().as_secs_f64() * 1000.0;
 
     let terms: HashSet<String> = crate::query::collect_terms(&combined_ast);
@@ -1589,6 +1628,7 @@ fn run_search(
         total,
         local_count,
         web_count,
+        complete_count,
         took_ms,
         results,
         has_more,
@@ -1596,6 +1636,7 @@ fn run_search(
         summary,
         instant_answer: crate::answers::try_answer(query_str).as_ref().map(InstantAnswerJson::from),
         did_you_mean: None,
+        corrected_to: None,
         related: Vec::new(),
         card: false,
     })

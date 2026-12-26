@@ -21,6 +21,8 @@ pub struct Image {
     /// The page about the picture, with its author and licence.
     pub page: String,
     pub thumbnail: String,
+    /// The same picture, larger.
+    pub preview: String,
     pub width: u64,
     pub height: u64,
     pub author: String,
@@ -98,9 +100,12 @@ fn read_one(page: &Value) -> Option<Image> {
         return None;
     }
     // The address ends in parameters that only count visits.
-    let thumbnail = info["thumburl"].as_str()?.split('?').next()?.to_string();
+    let address = |url: &Value| Some(url.as_str()?.split('?').next()?.to_string());
+    let thumbnail = address(&info["thumburl"])?;
+    // Small pictures have no larger version.
+    let preview = address(&info["responsiveUrls"]["2"]).unwrap_or_else(|| thumbnail.clone());
     let page = info["descriptionurl"].as_str()?.to_string();
-    if ![&thumbnail, &page].iter().all(|url| url.starts_with("https://")) {
+    if ![&thumbnail, &preview, &page].iter().all(|url| url.starts_with("https://")) {
         return None;
     }
     let author: String = about("Artist").chars().take(80).collect();
@@ -108,6 +113,7 @@ fn read_one(page: &Value) -> Option<Image> {
         title,
         page,
         thumbnail,
+        preview,
         width: info["thumbwidth"].as_u64()?,
         height: info["thumbheight"].as_u64()?,
         author,
@@ -139,6 +145,7 @@ mod tests {
         assert_eq!(found.images.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["First one", "Second one"]);
         assert_eq!((found.images[0].author.as_str(), found.images[0].license.as_str()), ("Ann", "CC BY 4.0"));
         assert_eq!(found.images[0].thumbnail, "https://thumb.wikimedia.org/a.jpg");
+        assert_eq!(found.images[0].preview, found.images[0].thumbnail);
         assert!(found.has_more);
     }
 

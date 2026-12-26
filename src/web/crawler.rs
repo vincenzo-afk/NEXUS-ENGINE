@@ -86,6 +86,10 @@ fn language_wanted(declared: Option<&str>, wanted: &[String]) -> bool {
     wanted.is_empty() || wanted.iter().any(|wanted| wanted.eq_ignore_ascii_case(language))
 }
 
+/// A site that refuses this many pages in a row is left alone for the rest of
+/// the crawl.
+const MOST_REFUSALS: usize = 5;
+
 /// Orchestrates a crawl: fetching, extracting, deduplicating, and
 /// indexing pages, following links breadth-first (bounded by priority)
 /// within the configured page/depth budget.
@@ -158,6 +162,7 @@ impl WebCrawler {
         let mut pending_links: HashMap<crate::document::DocId, Vec<(String, String)>> =
             HashMap::new();
         let mut pages_per_domain: HashMap<String, usize> = HashMap::new();
+        let mut refusals: HashMap<String, usize> = HashMap::new();
         let mut seen_feeds: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for seed in &options.seeds {
@@ -268,8 +273,18 @@ impl WebCrawler {
                 report
                     .errors
                     .push(format!("{}: HTTP {}", entry.url, response.status));
+                // A missing page says nothing about the rest of the site.
+                if !matches!(response.status, 404 | 410) {
+                    let count = refusals.entry(entry.domain.clone()).or_insert(0);
+                    *count += 1;
+                    if *count >= MOST_REFUSALS {
+                        warn!("{} keeps refusing, leaving it alone", entry.domain);
+                        queue.pause_domain(entry);
+                    }
+                }
                 continue;
             }
+            refusals.remove(&entry.domain);
             if (response.bytes.len() as u64) > self.config.max_page_size_bytes {
                 warn!("{} exceeds max page size, skipped", entry.url);
                 report
@@ -317,7 +332,7 @@ impl WebCrawler {
                             confidence: f.confidence,
                         });
                         if policy_verdict.should_filter() {
-                            debug!(
+                            warn!(
                                 "{}: filtered by safety classifier ({} flag(s), blocklisted={})",
                                 entry.url,
                                 policy_verdict.flags.len(),
@@ -817,5 +832,43 @@ mod language_tests {
             assert_eq!(language_wanted(declared, &english), wanted, "{declared:?}");
         }
         assert!(language_wanted(Some("nl"), &[]));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_site_that_keeps_refusing_is_left_alone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0_u8; 1024]);
+                let _ = write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let mut crawler = WebCrawler::new(WebCrawlConfig {
+            allowed_domains: vec!["127.0.0.1".to_string()],
+            default_delay_millis: 1,
+            max_retries: 0,
+            respect_robots: false,
+            discover_sitemaps: false,
+            discover_feeds: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let folder = std::env::temp_dir().join(format!("nexus-refusals-{}", std::process::id()));
+        let cache = ContentCache::new(folder.clone());
+        let options = CrawlOptions {
+            seeds: (0..20).map(|page| format!("http://127.0.0.1:{port}/{page}")).collect(),
+            queue_path: None,
+        };
+        let report = crawler.crawl(&mut Index::default(), &cache, &options).unwrap();
+        std::fs::remove_dir_all(&folder).ok();
+        assert_eq!(report.pages_fetched, MOST_REFUSALS);
     }
 }

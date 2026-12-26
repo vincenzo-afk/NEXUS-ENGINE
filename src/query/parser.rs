@@ -19,11 +19,6 @@ use log::debug;
 /// Parses a raw query string into a [`QueryNode`] tree.
 pub fn parse(input: &str) -> Result<QueryNode> {
     debug!("parsing query: '{}'", input);
-    if input.chars().filter(|&character| character == '"').count() % 2 != 0 {
-        return Err(NexusError::QueryParse(
-            "unterminated quoted phrase".to_string(),
-        ));
-    }
     let tokens = lex(input);
     if tokens.is_empty() {
         return Err(NexusError::QueryParse("empty query".to_string()));
@@ -416,9 +411,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unterminated_quoted_phrase() {
-        let error = parse("rust \"ownership and borrowing").unwrap_err();
-        assert!(matches!(error, NexusError::QueryParse(message) if message == "unterminated quoted phrase"));
+    fn ignores_a_quote_that_is_never_closed() {
+        assert_eq!(parse("\"memory leak").unwrap(), parse("memory leak").unwrap());
     }
 
     #[test]

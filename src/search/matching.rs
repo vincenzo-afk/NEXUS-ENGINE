@@ -228,6 +228,7 @@ impl<'a> Evaluator<'a> {
         match node {
             QueryNode::Term(term) => match self.word(term) {
                 Some((slot, lists)) => any_form(slot, &lists),
+                None if is_unindexable(term) => self.called(&[term.as_str()]),
                 None => MatchSet::default(),
             },
             QueryNode::Phrase(words) => self.phrase(words),
@@ -260,6 +261,36 @@ impl<'a> Evaluator<'a> {
             }
             _ => unreachable!("every remaining node type is a filter"),
         }
+    }
+
+    /// Web pages called exactly `words`, or with all of them in a row in their
+    /// title if they are many. For names made of words that are not indexed:
+    /// "to be or not to be".
+    fn called(&self, words: &[&str]) -> MatchSet {
+        const MANY: usize = 4;
+        let wanted = words.iter().copied().filter(|word| word.chars().any(char::is_alphanumeric)).collect::<Vec<_>>();
+        let Some(first) = wanted.first() else { return MatchSet::default() };
+        let name = wanted.join(" ");
+        let within = format!(" {name} ");
+        let plain = |text: &str| crate::text::words(text).map(|(_, word)| word).collect::<Vec<_>>().join(" ");
+        let mut found = self.all_documents();
+        found.docs.retain(|m| {
+            let Some(web) = self.index.web.get(m.doc_id) else { return false };
+            let (title, _) = self.index.store.lowercase_names(m.doc_id).unwrap_or_default();
+            if title.contains(first) {
+                let end = [" - ", " | ", " ("].iter().filter_map(|mark| title.find(mark)).min();
+                if plain(&title[..end.unwrap_or(title.len())]) == name
+                    || wanted.len() >= MANY && format!(" {} ", plain(title)).contains(&within)
+                {
+                    return true;
+                }
+            }
+            web.meta_description.lines().any(|other| {
+                // Lengths differ only by punctuation; most names fail here.
+                other.len() >= name.len() && other.len() < name.len() + 6 && plain(&other.to_lowercase()) == name
+            })
+        });
+        found
     }
 
     fn all_documents(&self) -> MatchSet {
@@ -302,7 +333,11 @@ impl<'a> Evaluator<'a> {
             .collect();
         found.sort_unstable_by_key(|(id, _)| *id);
         let slot = match found.as_slice() {
-            [] => return None,
+            // An index from before "c++" was a word of its own has it as "c".
+            [] => {
+                let letter = word.trim_end_matches(['+', '#']);
+                return if letter == word { None } else { self.word(letter) };
+            }
             [(id, list)] => self.slot(*id, list),
             _ => {
                 let terms = &mut self.terms;
@@ -334,7 +369,7 @@ impl<'a> Evaluator<'a> {
         let mut positive = Vec::new();
         let mut excluded = Vec::new();
         let mut filters: Vec<Filter<'a>> = Vec::new();
-        let mut skipped = false;
+        let mut skipped = Vec::new();
         // "how do vaccines work": the answer need not say "how". A search
         // made of nothing but such words does mean them.
         let has_subject = children.iter().any(|child| match child {
@@ -350,17 +385,15 @@ impl<'a> Evaluator<'a> {
             } else if matches!(child, QueryNode::Term(term) if is_unindexable(term)) {
                 // "how to boil an egg": `to` and `an` are never indexed, so
                 // requiring them would rule out every document.
-                skipped = true;
+                if let QueryNode::Term(term) = child {
+                    skipped.push(term.as_str());
+                }
             } else if has_subject && matches!(child, QueryNode::Term(term) if is_question_word(term)) {
                 continue;
             } else {
                 positive.push(child);
             }
         }
-        if positive.is_empty() && skipped {
-            return MatchSet::default();
-        }
-
         positive.sort_by_key(|child| self.estimate(child));
         let mut result: Option<MatchSet> = None;
         for child in positive {
@@ -374,7 +407,11 @@ impl<'a> Evaluator<'a> {
                 (Some(found), child) => intersect(&found, &self.evaluate(child)),
             });
         }
-        let mut result = result.unwrap_or_else(|| self.all_documents());
+        let mut result = match result {
+            Some(result) => result,
+            None if skipped.is_empty() => self.all_documents(),
+            None => self.called(&skipped),
+        };
         result.docs.retain(|m| filters.iter().all(|filter| filter(m.doc_id)));
         for inner in excluded {
             if result.docs.is_empty() {
@@ -493,7 +530,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         match parts.as_slice() {
-            [] => return MatchSet::default(),
+            [] => return self.called(&words.iter().map(String::as_str).collect::<Vec<_>>()),
             [(_, slot, list)] => return single_term(*slot, list),
             _ => {}
         }

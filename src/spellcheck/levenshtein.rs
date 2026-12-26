@@ -4,9 +4,9 @@
 //! spelling suggestions. Implemented with the classic two-row dynamic
 //! programming approach, which is O(n*m) time and O(min(n,m)) space.
 
-/// Computes the Levenshtein edit distance between two strings, i.e. the
-/// minimum number of single-character insertions, deletions, or
-/// substitutions required to turn `a` into `b`.
+/// Computes the edit distance between two strings, i.e. the minimum number of
+/// single-character insertions, deletions, substitutions, or swaps of two
+/// neighbours required to turn `a` into `b`. Swaps are the most common typo.
 pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -20,6 +20,7 @@ pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
 
     let mut prev_row: Vec<u32> = (0..=b.len() as u32).collect();
     let mut curr_row = vec![0u32; b.len() + 1];
+    let mut older_row = curr_row.clone();
 
     for i in 1..=a.len() {
         curr_row[0] = i as u32;
@@ -28,7 +29,11 @@ pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
             curr_row[j] = (prev_row[j] + 1) // deletion
                 .min(curr_row[j - 1] + 1) // insertion
                 .min(prev_row[j - 1] + cost); // substitution
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                curr_row[j] = curr_row[j].min(older_row[j - 2] + 1);
+            }
         }
+        std::mem::swap(&mut older_row, &mut prev_row);
         std::mem::swap(&mut prev_row, &mut curr_row);
     }
 
@@ -43,6 +48,9 @@ pub struct BoundedLevenshtein {
     max_distance: usize,
     text: Vec<char>,
     row: Vec<usize>,
+    /// The rows before and after `row`.
+    older: Vec<usize>,
+    next: Vec<usize>,
 }
 
 impl BoundedLevenshtein {
@@ -53,6 +61,8 @@ impl BoundedLevenshtein {
             max_distance: max_distance as usize,
             text: Vec::new(),
             row: Vec::new(),
+            older: Vec::new(),
+            next: Vec::new(),
         }
     }
 
@@ -71,21 +81,27 @@ impl BoundedLevenshtein {
         }
         self.row.clear();
         self.row.extend(0..=self.text.len());
+        let mut smallest_before = 0;
         for (i, &p) in self.pattern.iter().enumerate() {
-            let mut diagonal = self.row[0];
-            self.row[0] = i + 1;
-            let mut smallest = self.row[0];
+            self.next.clear();
+            self.next.push(i + 1);
+            let mut smallest = i + 1;
             for (j, &t) in self.text.iter().enumerate() {
-                let above = self.row[j + 1];
-                let cell = (diagonal + usize::from(p != t)).min(above + 1).min(self.row[j] + 1);
-                self.row[j + 1] = cell;
-                diagonal = above;
+                let mut cell =
+                    (self.row[j] + usize::from(p != t)).min(self.row[j + 1] + 1).min(self.next[j] + 1);
+                if i > 0 && j > 0 && p == self.text[j - 1] && self.pattern[i - 1] == t {
+                    cell = cell.min(self.older[j - 1] + 1);
+                }
+                self.next.push(cell);
                 smallest = smallest.min(cell);
             }
-            // Later rows can never get below the smallest value in this one.
-            if smallest > max {
+            // Later rows build on this one and, for swaps, the one before.
+            if smallest > max && smallest_before + 1 > max {
                 return None;
             }
+            smallest_before = smallest;
+            std::mem::swap(&mut self.older, &mut self.row);
+            std::mem::swap(&mut self.row, &mut self.next);
         }
         let distance = self.row[self.text.len()];
         (distance <= max).then_some(distance as u32)
@@ -119,7 +135,7 @@ mod tests {
 
     #[test]
     fn bounded_distance_agrees_with_the_full_computation() {
-        let words = ["", "a", "rust", "rusty", "trust", "crust", "élan", "elan", "kitten", "sitting"];
+        let words = ["", "a", "rust", "rusty", "trust", "crust", "élan", "elan", "kitten", "sitting", "rsut", "urts", "tikten"];
         for a in words {
             for max in 0..4 {
                 let mut bounded = BoundedLevenshtein::new(a, max);
@@ -129,5 +145,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn swapped_letters_are_one_change() {
+        assert_eq!(levenshtein_distance("pyhton", "python"), 1);
+        assert_eq!(levenshtein_distance("memroy", "memory"), 1);
     }
 }

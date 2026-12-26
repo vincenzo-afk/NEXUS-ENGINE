@@ -35,7 +35,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked --bin nexus
-      - name: Fetch recipes and health topics
+      - name: Fetch recipes, health topics and Hindi articles
         shell: bash
         run: |
           sudo apt-get install -yq lbzip2
@@ -44,9 +44,13 @@ jobs:
             curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py cookbook
           done > import/cookbook.jsonl
           python3 hosted/articles.py health > import/health.jsonl
+          python3 hosted/articles.py list hiwiki_content | while read -r url; do
+            curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py pick 10000
+          done > import/hindi.jsonl
           wc -l import/*.jsonl
           [ "$(wc -l < import/cookbook.jsonl)" -ge 1000 ]
           [ "$(wc -l < import/health.jsonl)" -ge 500 ]
+          [ "$(wc -l < import/hindi.jsonl)" -ge 5000 ]
       - name: Crawl and import
         env:
           GH_TOKEN: ${{ github.token }}

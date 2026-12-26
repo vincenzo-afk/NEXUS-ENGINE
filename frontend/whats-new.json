@@ -1,5 +1,20 @@
 [
   {
+    "version": "0.6.1",
+    "date": "2026-12-26",
+    "changes": [
+      "Select a picture to see it larger, and move through the others with the arrow keys.",
+      "Settings: open results in a new tab, choose °C or °F, and turn news in web results off.",
+      "Search for \"5 minute timer\" to start one.",
+      "A short privacy summary, at the bottom of the page.",
+      "Better first results: pages about what you searched for now come before pages that only mention it.",
+      "Typos are corrected when nothing matches, and C++ and C# are no longer mistaken for C.",
+      "Names made of small words are found: to be or not to be.",
+      "The same news story from several publishers is shown once.",
+      "AI agents get weather, exchange rates, the time and word meanings with their searches."
+    ]
+  },
+  {
     "version": "0.6.0",
     "date": "2026-12-26",
     "changes": [

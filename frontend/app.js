@@ -7,6 +7,7 @@
   const SAVED_KEY = 'nexus_saved_searches';
   const SITES_KEY = 'nexus_sites';
   const GROUPS_KEY = 'nexus_site_groups';
+  const SETTINGS_KEY = 'nexus_settings';
   const GROUPS = [
     { name: 'Programming', sites: 'doc.rust-lang.org, docs.rs, rust-lang.org, developer.mozilla.org, docs.python.org, go.dev, kernel.org, github.com' },
     { name: 'Reference', sites: 'wikipedia.org, wiktionary.org, britannica.com, gutenberg.org' },
@@ -84,6 +85,32 @@
 
   // Addresses come from crawled pages; never turn "javascript:" into a link.
   const safeUrl = (url) => (/^https?:/i.test(url || '') ? url : '#');
+
+  /* ---------- Settings (kept in this browser only) ---------- */
+  const settings = { newTab: false, news: true, units: '', ...load(SETTINGS_KEY, {}) };
+
+  function changeSetting(name, value) {
+    settings[name] = value;
+    store(SETTINGS_KEY, settings);
+    if (state.query || state.mode === 'news') search({ page: state.page, record: false });
+  }
+
+  function showSettings() {
+    $('set-new-tab').checked = settings.newTab;
+    $('set-news').checked = settings.news;
+    $('set-units').value = settings.units;
+    $('settings').hidden = false;
+    $('set-new-tab').focus();
+  }
+
+  // A link to another website.
+  function outsideLink(className, url) {
+    const link = make('a', className);
+    link.href = safeUrl(url);
+    link.rel = 'noopener noreferrer';
+    if (settings.newTab) link.target = '_blank';
+    return link;
+  }
 
   /* ---------- Theme ---------- */
   function applyTheme(theme) {
@@ -286,8 +313,10 @@
     results.className = 'results';
     results.replaceChildren(...state.results.map(renderResult));
     $('card').hidden = true;
-    if (data.card) showCard(signal);
-    else if (state.mode === 'web' && state.page === 1 && state.health && state.health.live) showTopStories(signal);
+    const timerLength = timerSeconds(state.query);
+    if (timerLength && state.page === 1) showTimer(timerLength);
+    else if (data.card) showCard(signal);
+    else if (settings.news && state.mode === 'web' && state.page === 1 && state.health && state.health.live) showTopStories(signal);
 
     const answer = data.instant_answer;
     $('instant-answer').hidden = !answer;
@@ -311,6 +340,8 @@
     renderPages();
     if (!state.results.length && !answer) renderEmpty();
 
+    $('corrected').hidden = !data.corrected_to;
+    $('corrected-to').textContent = data.corrected_to || '';
     $('correction').hidden = !data.did_you_mean;
     $('correction-btn').textContent = data.did_you_mean || '';
     const related = data.related || [];
@@ -328,7 +359,7 @@
 
   /* ---------- News, pictures and cards ---------- */
   function hideExtras() {
-    for (const id of ['instant-answer', 'summary', 'card', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
+    for (const id of ['instant-answer', 'summary', 'card', 'corrected', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
     $('export-csv-btn').hidden = $('export-json-btn').hidden = true;
   }
 
@@ -355,14 +386,22 @@
   function renderStory(story) {
     const item = make('article', 'result story');
     item.setAttribute('role', 'listitem');
-    const link = make('a', 'result-link');
-    link.href = safeUrl(story.url);
-    link.rel = 'noopener noreferrer';
+    const link = outsideLink('result-link', story.url);
     const from = make('div', 'story-from');
     from.append(make('span', 'story-source', story.source), ' · ', make('time', '', ago(story.published)));
     link.append(from, make('h2', 'result-title', story.title));
     item.append(link);
     if (story.excerpt) item.append(make('p', 'result-snippet', story.excerpt));
+    if (story.also) {
+      const also = make('p', 'story-also', 'Also: ');
+      story.also.slice(0, 4).forEach((report, i) => {
+        const other = outsideLink('', report.url);
+        other.textContent = report.source;
+        other.title = report.title;
+        also.append(i ? ', ' : '', other);
+      });
+      item.append(also);
+    }
     return item;
   }
 
@@ -389,9 +428,7 @@
         more.href = '/#' + new URLSearchParams({ q: state.query, m: 'news' });
         const list = make('div', 'top-stories-list');
         list.append(...stories.map((story) => {
-          const link = make('a', 'top-story');
-          link.href = safeUrl(story.url);
-          link.rel = 'noopener noreferrer';
+          const link = outsideLink('top-story', story.url);
           link.append(make('span', 'story-source', story.source), make('b', '', story.title), make('time', '', ago(story.published)));
           return link;
         }));
@@ -411,13 +448,16 @@
     state.results = images.map((image) => ({ ...image, url: image.page, is_web: true }));
     state.total = data.has_more ? (state.page + 1) * LIVE_PAGE_SIZE.images : (state.page - 1) * LIVE_PAGE_SIZE.images + images.length;
     results.className = 'results images';
-    results.replaceChildren(...images.map((image) => {
+    results.replaceChildren(...images.map((image, index) => {
       const item = make('figure', 'result image');
       item.setAttribute('role', 'listitem');
       item.style.setProperty('--ratio', String(image.width / image.height));
-      const link = make('a');
-      link.href = safeUrl(image.page);
-      link.rel = 'noopener noreferrer';
+      const link = outsideLink('', image.page);
+      link.addEventListener('click', (event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        viewImage(index);
+      });
       const picture = make('img');
       Object.assign(picture, { loading: 'lazy', alt: image.title, width: image.width, height: image.height });
       picture.addEventListener('error', () => item.remove());
@@ -431,6 +471,103 @@
     $('results-stats').textContent = images.length ? 'Free to use under the licence shown, from Wikimedia Commons' : '';
     renderPages();
     if (!images.length) renderEmpty();
+  }
+
+  let viewed = 0;
+  function viewImage(index) {
+    const image = state.results[index];
+    if (!image) return;
+    viewed = index;
+    const picture = $('viewer-image');
+    // The small one is there already; the larger one replaces it once loaded.
+    picture.src = safeUrl(image.thumbnail);
+    const larger = new Image();
+    larger.onload = () => { if (viewed === index) picture.src = larger.src; };
+    larger.src = safeUrl(image.preview || image.thumbnail);
+    picture.alt = $('viewer-title').textContent = image.title;
+    picture.width = 960;
+    picture.height = Math.round(960 * image.height / image.width);
+    $('viewer-by').textContent = [image.author, image.license].filter(Boolean).join(' · ');
+    $('viewer-page').href = safeUrl(image.page);
+    $('viewer-previous').disabled = index === 0;
+    $('viewer-next').disabled = index === state.results.length - 1;
+    if ($('viewer').hidden) {
+      $('viewer').hidden = false;
+      $('viewer-close').focus();
+    }
+  }
+
+  function closeViewer() {
+    if ($('viewer').hidden) return;
+    $('viewer').hidden = true;
+    const link = results.children[viewed] && results.children[viewed].querySelector('a');
+    if (link) link.focus();
+  }
+
+  // "5 minute timer", "timer 1 hour 30 minutes"; 0 if it is something else.
+  function timerSeconds(query) {
+    const words = query.toLowerCase().replace(/^(set|start)\s+/, '').replace(/^(a|an)\s+/, '');
+    const length = (/^timer(?:\s+for)?\s+(.+)$/.exec(words) || /^(.+?)[\s-]+timer$/.exec(words) || [])[1];
+    if (!length) return 0;
+    const UNITS = { s: 1, m: 60, h: 3600 };
+    let seconds = 0;
+    const rest = length.replace(/(\d+(?:\.\d+)?)[\s-]*(h|hours?|hrs?|m|minutes?|mins?|s|seconds?|secs?)\b/g, (_, n, unit) => {
+      seconds += n * UNITS[unit[0]];
+      return '';
+    });
+    return /^(\s|and|,)*$/.test(rest) && seconds <= 24 * 3600 ? Math.round(seconds) : 0;
+  }
+
+  function showTimer(length) {
+    let left = length;
+    let end = 0; // when it will ring, while it runs
+    let timer = null;
+    let sound = null;
+    const clock = make('p', 'card-main');
+    clock.setAttribute('role', 'timer');
+    const start = make('button', 'btn', 'Start');
+    const reset = make('button', 'text-btn', 'Reset');
+    start.type = reset.type = 'button';
+    const show = () => {
+      const [h, m, s] = [Math.floor(left / 3600), Math.floor(left / 60) % 60, left % 60];
+      clock.textContent = [...(h ? [h] : []), h ? String(m).padStart(2, '0') : m, String(s).padStart(2, '0')].join(':');
+      start.textContent = end ? 'Pause' : 'Start';
+      start.hidden = !left;
+    };
+    const stop = () => { clearInterval(timer); end = 0; };
+    const tick = () => {
+      // Another search replaced the card.
+      if (!clock.isConnected) return stop();
+      left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+      if (!left) { stop(); ring(); }
+      show();
+    };
+    const ring = () => {
+      clock.classList.add('ringing');
+      for (let i = 0; sound && i < 6; i++) {
+        const tone = sound.createOscillator();
+        tone.frequency.value = i % 2 ? 660 : 880;
+        tone.connect(sound.destination);
+        tone.start(sound.currentTime + i * 0.35);
+        tone.stop(sound.currentTime + i * 0.35 + 0.2);
+      }
+    };
+    start.addEventListener('click', () => {
+      if (end) stop();
+      else {
+        // Browsers only allow sound that begins with a click.
+        try { sound = sound || new AudioContext(); } catch { /* silent then */ }
+        end = Date.now() + left * 1000;
+        timer = setInterval(tick, 200);
+      }
+      show();
+    });
+    reset.addEventListener('click', () => { stop(); left = length; clock.classList.remove('ringing'); show(); });
+    const buttons = make('p', 'card-buttons');
+    buttons.append(start, reset);
+    show();
+    $('card').replaceChildren(make('h2', '', 'Timer'), clock, buttons);
+    $('card').hidden = false;
   }
 
   function showCard(signal) {
@@ -452,7 +589,7 @@
   const CARDS = {
     weather(data) {
       // Computers all over the world are set to American English.
-      const fahrenheit = /-US$/.test(navigator.language) && /^America\/|Honolulu/.test(Intl.DateTimeFormat().resolvedOptions().timeZone);
+      const fahrenheit = settings.units ? settings.units === 'f' : /-US$/.test(navigator.language) && /^America\/|Honolulu/.test(Intl.DateTimeFormat().resolvedOptions().timeZone);
       const degrees = (celsius) => Math.round(fahrenheit ? celsius * 1.8 + 32 : celsius) + '°';
       const wind = fahrenheit ? Math.round(data.wind / 1.609) + ' mph' : Math.round(data.wind) + ' km/h';
       const now = make('p', 'card-main', degrees(data.temperature) + (fahrenheit ? 'F' : 'C'));
@@ -705,7 +842,7 @@
     link.addEventListener('click', (event) => {
       if (event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
-      openResult(index);
+      openResult(index, settings.newTab && result.is_web);
     });
 
     const site = make('div', 'result-site');
@@ -1049,6 +1186,8 @@
   input.addEventListener('blur', closeSuggestions);
 
   document.addEventListener('keydown', (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (step && !$('viewer').hidden) return viewImage(viewed + step);
     const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
     if (event.key === '/' && !typing) {
       event.preventDefault();
@@ -1058,7 +1197,8 @@
       toggleShortcuts(true);
     } else if (event.key === 'Escape') {
       toggleShortcuts(false);
-      for (const id of ['onion-confirm-modal', 'whats-new', 'my-sites', 'api']) $(id).hidden = true;
+      for (const id of ['onion-confirm-modal', 'whats-new', 'my-sites', 'api', 'settings', 'privacy']) $(id).hidden = true;
+      closeViewer();
       closeMenus();
     }
   });
@@ -1146,6 +1286,16 @@
     search();
   });
   $('ai-ask').addEventListener('click', askAi);
+  $('settings-open').addEventListener('click', showSettings);
+  $('settings-close').addEventListener('click', () => { $('settings').hidden = true; });
+  $('set-new-tab').addEventListener('change', (event) => changeSetting('newTab', event.target.checked));
+  $('set-news').addEventListener('change', (event) => changeSetting('news', event.target.checked));
+  $('set-units').addEventListener('change', (event) => changeSetting('units', event.target.value));
+  $('privacy-open').addEventListener('click', () => { $('privacy').hidden = false; $('privacy-close').focus(); });
+  $('privacy-close').addEventListener('click', () => { $('privacy').hidden = true; });
+  $('viewer-close').addEventListener('click', closeViewer);
+  $('viewer-previous').addEventListener('click', () => viewImage(viewed - 1));
+  $('viewer-next').addEventListener('click', () => viewImage(viewed + 1));
   $('api-open').addEventListener('click', showApi);
   $('api-create').addEventListener('click', createApiKey);
   $('api-close').addEventListener('click', () => { $('api').hidden = true; });

@@ -25,8 +25,8 @@ by hand from the Actions tab. It then commits `hosted/index-date.txt`, which
 deploys the site with the new index. If a crawl or a
 deployment fails, the site stays as it was.
 
-Article texts are from the English Wikipedia (CC BY-SA 4.0), shortened, and every
-result links to its article. Official websites and their descriptions are from
+Article texts are from the English and Hindi Wikipedias (CC BY-SA 4.0), shortened, and
+every result links to its article. Official websites and their descriptions are from
 Wikidata (CC0). Recipes are from the Wikibooks Cookbook (CC BY-SA 4.0) and health
 topics from MedlinePlus (public domain).
 
@@ -86,7 +86,7 @@ link to *What's new*.
 
 Add addresses to `hosted/seeds.txt` and the domain to `allowed_domains` in
 `hosted/nexus.toml`. If the site belongs in a tab, also add it to `src/api/topics.rs`.
-The crawl takes up to 50 minutes and honours each site's `robots.txt`; sites that
+The crawl takes up to 65 minutes and honours each site's `robots.txt`; sites that
 refuse crawlers are left out. To try it locally:
 
 ```sh
@@ -95,6 +95,8 @@ gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/im
 python3 hosted/articles.py health > /tmp/import/health.jsonl
 url=$(python3 hosted/articles.py list enwikibooks_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py cookbook > /tmp/import/cookbook.jsonl
+url=$(python3 hosted/articles.py list hiwiki_content)
+curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py pick 10000 > /tmp/import/hindi.jsonl
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
 cp hosted/*.txt hosted/sites.jsonl hosted/articles.py /tmp
 NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000

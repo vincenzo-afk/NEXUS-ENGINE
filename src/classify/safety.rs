@@ -140,24 +140,24 @@ impl PolicyClassifier {
         }
     }
 
-    /// Flags a hostname that embeds a well-known brand name but isn't
-    /// that brand's actual registrable domain (crude substring + edit
-    /// distance check, not a real WHOIS/certificate-transparency lookup).
+    /// Flags a hostname that has a well-known brand and a word such as
+    /// "login" in it, but isn't the brand's own. The brand alone is not
+    /// enough: apple.stackexchange.com is about Apple.
     fn brand_impersonation(host: &str) -> Option<PolicyFlag> {
-        for brand in COMMONLY_IMPERSONATED_BRANDS {
-            let is_legit_domain = host == format!("{brand}.com")
-                || host.ends_with(&format!(".{brand}.com"))
-                || host == format!("{brand}.co")
-                || host == format!("{brand}.gov");
-            if !is_legit_domain && host.contains(brand) {
-                return Some(PolicyFlag {
-                    category: PolicyCategory::Phishing,
-                    confidence: 0.7,
-                    reason: format!("hostname '{host}' references brand '{brand}' but is not its domain"),
-                });
-            }
+        const LURES: &[&str] = &[
+            "account", "billing", "confirm", "login", "secure", "security", "signin", "support", "update", "verify",
+        ];
+        let words = || host.split(|c: char| !c.is_alphanumeric());
+        let own_name = crate::webdoc::site_of(host).split('.').next().unwrap_or_default();
+        let brand = COMMONLY_IMPERSONATED_BRANDS.iter().find(|brand| words().any(|word| word == **brand))?;
+        if own_name == *brand || !words().any(|word| LURES.contains(&word)) {
+            return None;
         }
-        None
+        Some(PolicyFlag {
+            category: PolicyCategory::Phishing,
+            confidence: 0.7,
+            reason: format!("hostname '{host}' references brand '{brand}' but is not its domain"),
+        })
     }
 
     /// A login/password form combined with a non-HTTPS URL, or with a
@@ -198,13 +198,14 @@ impl PolicyClassifier {
     /// combined with a request for payment/gift cards) is a well-known
     /// scam-copy pattern, checked as co-occurrence of an urgency phrase
     /// and a payment-request phrase (either alone is far too common in
-    /// legitimate marketing copy to flag by itself).
+    /// legitimate marketing copy to flag by itself). Every shop sells gift
+    /// cards and has offers for a limited time, so neither counts.
     fn scam_urgency_language(content: &ExtractedContent) -> Option<PolicyFlag> {
         let text = content.indexable_text().to_lowercase();
-        let urgency = ["act now", "account will be suspended", "verify immediately", "limited time", "final notice"]
+        let urgency = ["act now", "account will be suspended", "verify immediately", "final notice"]
             .iter()
             .any(|p| text.contains(p));
-        let payment_ask = ["gift card", "wire transfer", "send bitcoin", "processing fee", "claim your prize"]
+        let payment_ask = ["send a gift card", "pay with gift card", "pay with a gift card", "buy gift cards and", "wire transfer", "send bitcoin", "processing fee", "claim your prize"]
             .iter()
             .any(|p| text.contains(p));
         if urgency && payment_ask {
@@ -257,9 +258,12 @@ impl PolicyClassifier {
     /// the category label, to avoid the list itself becoming a mini
     /// index of the terms it watches for.
     fn explicit_content_signal(content: &ExtractedContent) -> Option<PolicyFlag> {
-        const SIGNAL_TERMS: &[&str] = &["xxx", "porn", "nsfw content warning", "adult content warning"];
+        const WARNINGS: &[&str] = &["nsfw content warning", "adult content warning"];
         let text = content.indexable_text().to_lowercase();
-        let hits = SIGNAL_TERMS.iter().filter(|t| text.contains(*t)).count();
+        // One mention is a page about the subject, or a size.
+        let mentions = text.split(|c: char| !c.is_alphanumeric()).filter(|word| matches!(*word, "xxx" | "porn")).count();
+        let warnings = WARNINGS.iter().filter(|warning| text.contains(*warning)).count();
+        let hits = mentions / 3 + warnings;
         if hits > 0 {
             Some(PolicyFlag {
                 category: PolicyCategory::Explicit,
@@ -336,5 +340,22 @@ mod tests {
         );
         let verdict = classifier.classify("https://example.com/garden-tips", &content);
         assert!(!verdict.should_filter());
+    }
+
+    #[test]
+    fn ordinary_pages_are_not_filtered() {
+        let classifier = PolicyClassifier::new();
+        for (url, text) in [
+            ("https://www.ikea.com/in/en", "Limited time offers on sofas. Buy a gift card. Sizes up to XXXL."),
+            ("https://www.google.co.in/account", "Your account"),
+            ("https://apple.stackexchange.com/", "Questions on Apple products"),
+            ("https://purchase.example.com/support", "How to order"),
+            ("https://www.nhs.uk/addiction", "Some people feel addicted to porn."),
+        ] {
+            let verdict = classifier.classify(url, &content_with_text(vec![text], vec![]));
+            assert!(!verdict.should_filter(), "{url}: {:?}", verdict.flags);
+        }
+        let adult = content_with_text(vec!["Free porn, xxx porn"], vec![]);
+        assert!(classifier.classify("https://example.com/", &adult).should_filter());
     }
 }

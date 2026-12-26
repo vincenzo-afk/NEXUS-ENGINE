@@ -4,7 +4,7 @@
 
 [![Rust edition](https://img.shields.io/badge/Rust-2021-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![WASM target](https://img.shields.io/badge/WASM-wasm32--unknown--unknown-654ff0?logo=webassembly&logoColor=white)](https://webassembly.org/)
-[![License declared](https://img.shields.io/badge/license-MIT-blue.svg)](./Cargo.toml)
+[![License declared](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 [Documentation](#getting-started) · [HTTP API](#http-api) · [Report a bug](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=bug_report.md) · [Request a feature](https://github.com/vincenzo-afk/NEXUS-ENGINE/issues/new?template=feature_request.md)
 
@@ -62,7 +62,7 @@ The executable parses CLI input and dispatches to the library modules. The HTTP 
 
 | Area | Verified technology |
 | --- | --- |
-| Language and edition | Rust 2021; package version `0.6.0`. [1] |
+| Language and edition | Rust 2021; package version `0.6.1`. [1] |
 | CLI | `clap` 4.4.18 with derived subcommands. [1] [2] |
 | HTTP and WebSocket | `tiny_http` 0.12 and `tungstenite` 0.21. [1] |
 | Crawl and extraction | `reqwest`, `scraper`, `quick-xml`, `pdf-extract`, and format-specific extractors. [1] |
@@ -269,7 +269,6 @@ NEXUS-ENGINE/
 | ⚠️ | The `tor` mode searches already-indexed onion documents; it needs a configured and reachable Tor proxy to crawl or reach onion services. |
 | ⚠️ | Optional AI features are disabled until an OpenAI-compatible endpoint and API key are configured. |
 | ⚠️ | News, pictures and answer cards ask other servers and are off until `[live]` is enabled. |
-| ⚠️ | The Cargo manifest declares MIT, but a root `LICENSE` text file is not present in this revision. |
 
 The project’s changelog is its [Git history](https://github.com/vincenzo-afk/NEXUS-ENGINE/commits/main).
 
@@ -314,7 +313,7 @@ Read [SECURITY.md](./SECURITY.md) before reporting a vulnerability. The policy d
 
 ## License
 
-The package manifest declares the [MIT license](./Cargo.toml). A root `LICENSE` file is not present in the current repository revision, so downstream users should review and resolve that packaging gap before relying on a bundled license text.
+Nexus is available under the [MIT license](./LICENSE).
 
 ## Acknowledgments
 

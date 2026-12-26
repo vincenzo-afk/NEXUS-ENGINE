@@ -23,8 +23,8 @@ const STOPWORDS: &[&str] = &[
 /// Words that make a question out of a search. They are indexed, so that
 /// quoting them works, but a page need not contain them to be the answer.
 const QUESTION_WORDS: &[&str] = &[
-    "about", "am", "any", "could", "how", "me", "should", "some", "there", "what", "when", "where",
-    "which", "who", "whom", "whose", "why", "would",
+    "about", "am", "any", "could", "how", "me", "should", "some", "there", "versus", "vs", "what",
+    "when", "where", "which", "who", "whom", "whose", "why", "would",
 ];
 
 /// Whether `word` (normalized) only phrases the question: the "how" of "how

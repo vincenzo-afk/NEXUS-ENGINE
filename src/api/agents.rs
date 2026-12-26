@@ -14,7 +14,7 @@
 //! requests, so there is nowhere to store them, and nothing about who
 //! created one is recorded. Changing the secret withdraws every key.
 
-use super::{api_key_from_headers, header_value, run_search, static_header, ApiResponse, PersonalizationCache, ServeOptions};
+use super::{api_key_from_headers, correcting_typos, header_value, run_search, static_header, ApiResponse, PersonalizationCache, ServeOptions};
 use crate::api::rate_limit::RateLimiter;
 use crate::config::Config;
 use crate::index::Index;
@@ -113,6 +113,7 @@ pub(super) struct Service<'a> {
     pub rate_limiter: &'a RateLimiter,
     pub options: &'a ServeOptions,
     pub live: Option<&'a crate::live::Live>,
+    pub suggesters: &'a super::Suggesters,
 }
 
 /// Which pages a program wants results from.
@@ -232,7 +233,7 @@ impl Service<'_> {
 
     fn search(&self, q: &str, limit: usize, page: usize, only: Only) -> Answer {
         if q.trim().is_empty() {
-            return Err(Failure::new(400, "missing the search words (q)"));
+            return Err(Failure::new(400, "the search words are empty: say what to look for"));
         }
         let limit = limit.clamp(1, 50);
         let offset = page.max(1).saturating_sub(1).saturating_mul(limit);
@@ -242,19 +243,37 @@ impl Service<'_> {
         let mut params = HashMap::from([("mode".to_string(), "web".to_string())]);
         params.extend(only.site.map(|site| ("site".to_string(), site)));
         params.extend(only.topic.map(|topic| ("topic".to_string(), topic)));
-        let found = run_search(
-            self.index,
-            self.content_cache,
-            self.ranking,
-            &self.config.ai,
-            self.personalization_cache,
-            q,
-            offset,
-            limit,
-            &params,
-        )
-        .map_err(|e| Failure::new(400, e.to_string()))?;
-        Ok(compact(&found, page.max(1)))
+        let words = self.suggesters.for_mode(self.index, crate::search::SearchMode::Web);
+        let found = correcting_typos(q, words, |q| {
+            run_search(
+                self.index,
+                self.content_cache,
+                self.ranking,
+                &self.config.ai,
+                self.personalization_cache,
+                q,
+                offset,
+                limit,
+                &params,
+            )
+        });
+        let everywhere = params.len() == 1 && page <= 1;
+        // Weather, exchange rates, the time somewhere and word meanings. The
+        // search is still good if their servers are not.
+        let card = self.live.filter(|_| everywhere).and_then(|live| live.card(q).ok().flatten());
+        let card: Option<Value> = card.and_then(|card| serde_json::from_str(&card).ok());
+        let found = found.map_err(|e| Failure::new(400, e.to_string()))?;
+        let mut reply = compact(&found, page.max(1));
+        reply["limit"] = json!(limit);
+        if let Some(mut card) = card {
+            // The web page keeps its own clock going; a program wants the time.
+            if let Some(offset) = card["utc_offset_seconds"].as_i64().filter(|_| card["kind"] == "time") {
+                let zone = i32::try_from(offset).ok().and_then(chrono::FixedOffset::east_opt);
+                card["local_time"] = json!(zone.map(|zone| chrono::Utc::now().with_timezone(&zone).to_rfc3339()));
+            }
+            reply["answer"] = card;
+        }
+        Ok(reply)
     }
 
     /// Recent stories about `q`, or the headlines if it is empty.
@@ -268,11 +287,19 @@ impl Service<'_> {
             .iter()
             .map(|article| {
                 let date = chrono::DateTime::from_timestamp(article.published, 0).map(|date| date.to_rfc3339());
-                json!({ "title": article.title, "url": article.url, "source": article.source,
-                        "excerpt": article.excerpt, "published": date })
+                let mut story = json!({ "title": article.title, "url": article.url, "source": article.source,
+                                        "published": date });
+                // Some publishers announce only the headline.
+                if !article.excerpt.is_empty() {
+                    story["excerpt"] = json!(article.excerpt);
+                }
+                if !article.also.is_empty() {
+                    story["also_reported_by"] = json!(article.also);
+                }
+                story
             })
             .collect();
-        Ok(json!({ "query": q, "total": found.total, "page": page.max(1), "articles": articles }))
+        Ok(json!({ "query": q, "total": found.total, "page": page.max(1), "limit": limit, "articles": articles }))
     }
 
     fn page(&self, url: &str) -> Answer {
@@ -352,7 +379,9 @@ fn tools(with_news: bool) -> Value {
     let mut tools = json!([
         {
             "name": "search",
-            "description": "Search the web index. Returns titles, addresses and excerpts, best first.",
+            "description": "Search the web index. Returns titles, addresses and excerpts, best first. Also has an \
+                `answer` for sums, units, \"weather in Chennai\", \"100 usd to inr\", \"time in Tokyo\" and \
+                \"define serendipity\". Typos are corrected if nothing matches; `corrected_query` then says to what.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,10 +445,17 @@ fn compact(found: &ApiResponse, page: usize) -> Value {
     let mut reply = json!({
         "query": found.query,
         "total": found.total,
+        "total_with_every_word": found.complete_count,
         "page": page,
         "has_more": found.has_more,
         "results": results,
     });
+    if let Some(corrected) = &found.corrected_to {
+        reply["corrected_query"] = json!(corrected);
+    }
+    if let Some(meant) = &found.did_you_mean {
+        reply["did_you_mean"] = json!(meant);
+    }
     if let Some(summary) = &found.summary {
         reply["summary"] = json!(summary);
     }
@@ -451,6 +487,7 @@ mod tests {
             rate_limiter: &rate_limiter,
             options: &options,
             live: None,
+            suggesters: &Default::default(),
         });
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -509,6 +546,17 @@ mod tests {
             let found = call("tools/call", json!({ "name": "search", "arguments": { "query": "tide" } }));
             let text = found["result"]["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("https://example.com/tides") && !text.contains("**"), "{text}");
+            let search = |query: &str| {
+                let found = call("tools/call", json!({ "name": "search", "arguments": { "query": query, "limit": 500 } }));
+                found["result"].clone()
+            };
+            let text = |result: &Value| result["content"][0]["text"].as_str().unwrap().to_string();
+            assert!(text(&search("tide")).contains("\"limit\": 50"));
+            let typo = text(&search("tdies"));
+            assert!(typo.contains("\"corrected_query\": \"tides\"") && typo.contains("example.com"), "{typo}");
+            for wrong in ["", "-tides"] {
+                assert_eq!(search(wrong)["isError"], true, "{wrong}");
+            }
             let page = call("tools/call", json!({ "name": "read_page", "arguments": { "url": "https://example.com/tides" } }));
             assert!(page["result"]["content"][0]["text"].as_str().unwrap().contains("The moon causes"));
             let missing = call("tools/call", json!({ "name": "read_page", "arguments": { "url": "file:///etc/passwd" } }));

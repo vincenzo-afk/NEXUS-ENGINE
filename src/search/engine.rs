@@ -126,6 +126,8 @@ pub struct SearchOutcome {
     pub local_count: usize,
     /// Of `total`, how many are web results.
     pub web_count: usize,
+    /// Of `total`, how many contain every word of the query.
+    pub complete_count: usize,
     /// An instant-answer card (arithmetic or unit conversion) if the raw
     /// query text looked like one — see `crate::answers::try_answer`.
     /// Populated by [`search_query`], not by [`search`] itself (`search`
@@ -363,6 +365,7 @@ fn search_with_personalization(
 
     let total = ranked.len();
     let web_count = ranked.iter().filter(|r| r.web.is_some()).count();
+    let complete_count = ranked.iter().filter(|r| r.missing.is_empty()).count();
     let results = top_page(ranked, offset, limit)
         .into_iter()
         .map(Ranked::into_result)
@@ -372,6 +375,7 @@ fn search_with_personalization(
         total,
         local_count: total - web_count,
         web_count,
+        complete_count,
         #[cfg(not(target_family = "wasm"))]
         instant_answer: None,
         #[cfg(not(target_family = "wasm"))]
@@ -475,10 +479,13 @@ const ADULT: &[&str] = &[
     "erotic", "erotica", "hentai", "incest", "nude", "nudity", "orgasm", "pedophilia", "porn", "pornographic",
     "pornography", "prostitution", "rape", "sex", "sexual", "sexuality",
 ];
-const ADULT_FACTOR: f32 = 0.2;
+const ADULT_FACTOR: f32 = 0.1;
 
 /// How much a title that needs a qualifier in brackets counts.
 const QUALIFIED_TITLE_FACTOR: f32 = 0.6;
+
+/// How much a page counts whose title has none of the words searched for.
+const OFF_TITLE_FACTOR: f32 = 0.5;
 
 /// Someone who types the name of a site wants the site.
 const HOME_PAGE_BOOST: f32 = 3.0;
@@ -503,11 +510,8 @@ fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q [&'q
     const SEPARATORS: [&str; 5] = [" - ", " | ", " — ", " – ", " · "];
     let says_query = |subject: &str| {
         // "the taj mahal": words that are never searched for don't count.
-        let words = subject
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty() && !crate::text::is_stopword(word));
-        words.clone().count() == terms.len()
-            && terms.clone().all(|forms| words.clone().any(|word| forms.contains(&word)))
+        let words = || crate::text::words(subject).map(|(_, word)| word).filter(|word| !crate::text::is_stopword(word));
+        words().count() == terms.len() && terms.clone().all(|forms| words().any(|word| forms.contains(&word)))
     };
     // Up to each separator in turn: "array - javascript | mdn" is about
     // "javascript arrays".
@@ -736,12 +740,23 @@ fn rank<'a>(
         let mut bm25 = 0.0;
         let mut filename_match = !hits.is_empty();
         let mut url_match = false;
+        let mut title_weight = 0.0;
+        let mut hit_weight = 0.0;
         let (name, path) = index.store.lowercase_names(doc_id).unwrap_or_default();
         for hit in hits {
             let term = &terms[hit.term as usize];
             bm25 += scorer.term_score(term.weight, hit.frequency, length_norm);
-            filename_match = filename_match && term.is_in(name);
+            let in_title = term.is_in(name);
+            filename_match = filename_match && in_title;
+            hit_weight += term.weight;
+            if in_title {
+                title_weight += term.weight;
+            }
             url_match = url_match || term.is_in(path);
+        }
+        // Found by a filter or by its name alone: the best known pages lead.
+        if hits.is_empty() && web.is_some() {
+            bm25 = 1.0;
         }
         let title_is_query = missing.is_empty()
             && filename_match
@@ -759,7 +774,12 @@ fn rank<'a>(
             continue;
         };
         if !missing.is_empty() {
-            explanation.final_score *= coverage * coverage;
+            explanation.final_score *= coverage.powi(4);
+        }
+        // The Titanic was the largest liner on the ocean, but is not what
+        // "largest ocean" is about.
+        if web.is_some() && hit_weight > 0.0 {
+            explanation.final_score *= OFF_TITLE_FACTOR + (1.0 - OFF_TITLE_FACTOR) * title_weight / hit_weight;
         }
         // "The Child (2026 film)" says itself that it is not what "child"
         // usually means.
@@ -1974,5 +1994,30 @@ mod tests {
         assert_eq!(paged, all);
         assert!(page(100, 10).is_empty());
         assert!(page(0, 0).is_empty());
+    }
+
+    #[test]
+    fn names_made_of_small_words_are_found() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/1", "To be, or not to be - Wikipedia", "a speech by hamlet");
+        index_web(&mut index, "https://b.org/2", "Hamlet", "to be or not to be");
+        index_web(&mut index, "https://c.org/3", "Up (film) - Wikipedia", "a house flies away");
+        let titles = |query: &str| -> Vec<String> {
+            parse_and_search(&index, query, SearchMode::Web).results.into_iter().map(|r| r.file_name).collect()
+        };
+        assert_eq!(titles("to be or not to be"), ["To be, or not to be - Wikipedia"]);
+        assert_eq!(titles("\"to be or not to be\""), ["To be, or not to be - Wikipedia"]);
+        assert_eq!(titles("up"), ["Up (film) - Wikipedia"]);
+        assert!(titles("not").is_empty());
+    }
+
+    #[test]
+    fn c_plus_plus_is_not_c() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/1", "C (programming language)", "c is a language");
+        index_web(&mut index, "https://b.org/2", "C++", "c++ is a language with classes");
+        index_web(&mut index, "https://c.org/3", "Comparison", "c++ and c# compared");
+        assert_eq!(parse_and_search(&index, "c++", SearchMode::Web).results[0].file_name, "C++");
+        assert_eq!(parse_and_search(&index, "c++ vs c#", SearchMode::Web).results[0].file_name, "Comparison");
     }
 }
