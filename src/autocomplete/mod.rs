@@ -190,6 +190,12 @@ impl Autocomplete {
         matches.into_iter().take(limit).map(|(title, _)| title.to_string()).collect()
     }
 
+    /// Subjects that start with the whole query and go on: "solar" leads to
+    /// "solar eclipse".
+    pub fn continuations(&self, query: &str, limit: usize) -> Vec<String> {
+        self.titles_starting_with(&format!("{} ", crate::text::normalize(query.trim())), limit)
+    }
+
     /// The query with every unknown word replaced by the closest known one,
     /// or `None` if there is nothing to correct. Only plain words change:
     /// quotes, filters and operators stay exactly as typed.
@@ -222,8 +228,12 @@ impl Autocomplete {
         // Two changes in a short word make a different word, not a typo.
         let mut matcher = crate::spellcheck::BoundedLevenshtein::new(&word, if length < 6 { 1 } else { 2 });
         let first = word.chars().next();
+        // In a large index, a word on a page or two is most likely a typo
+        // itself.
+        let too_rare = (self.titles.len() / 20_000) as u32;
         self.terms
             .iter()
+            .filter(|(_, frequency)| *frequency > too_rare)
             .filter(|(term, _)| term.chars().all(char::is_alphabetic))
             .filter_map(|(term, frequency)| {
                 // A word ten times as common is worth one more change:
@@ -257,6 +267,7 @@ mod tests {
         assert_eq!(words.correct("zebra"), None);
         assert_eq!(words.suggest("you", 2), ["youtube", "you tube"]);
         assert_eq!(words.suggest("lang", 2), ["language", "languages"]);
+        assert_eq!(words.continuations("You ", 5), ["you tube"]);
     }
 
     #[test]

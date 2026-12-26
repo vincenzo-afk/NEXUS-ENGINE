@@ -56,8 +56,9 @@ pub fn import(index: &mut Index, content_cache: &ContentCache, lines: impl BufRe
                     log::warn!("skipping a page with a bad address: {}", page.url);
                     return Ok(None);
                 };
-                let aliases = page.aliases.join(" \n ");
-                let text = format!("{} \n {} \n {}", page.title, page.text, aliases);
+                // Other names are searchable but not part of what is shown.
+                let text = format!("{} \n {}", page.title, page.text);
+                let searchable = format!("{text} \n {}", page.aliases.join(" \n "));
                 let metadata = DocumentMetadata {
                     path: url.as_str().into(),
                     file_name: page.title.clone(),
@@ -67,7 +68,7 @@ pub fn import(index: &mut Index, content_cache: &ContentCache, lines: impl BufRe
                     token_count: 0,
                     acl: crate::entity::Acl::public(),
                 };
-                let mut document = PreparedDocument::new(Document { metadata, content: text.clone() });
+                let mut document = PreparedDocument::new(Document { metadata, content: searchable });
                 document.keep_only_text();
                 let domain = super::canonical::domain_of(&url);
                 Ok(Some((Page { url: url.into(), ..page }, domain, text, document)))

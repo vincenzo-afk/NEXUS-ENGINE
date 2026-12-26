@@ -44,7 +44,7 @@ pub fn extract_xlsx(bytes: &[u8]) -> ExtractedText {
     }
 
     let sheet_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| archive.by_index(i).ok()?.name().ok().map(|name| name.to_string()))
         .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
         .collect();
 
@@ -77,7 +77,7 @@ pub fn extract_pptx(bytes: &[u8]) -> ExtractedText {
     };
 
     let mut slide_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| archive.by_index(i).ok()?.name().ok().map(|name| name.to_string()))
         .filter(|n| {
             (n.starts_with("ppt/slides/slide") || n.starts_with("ppt/notesSlides/notesSlide"))
                 && n.ends_with(".xml")

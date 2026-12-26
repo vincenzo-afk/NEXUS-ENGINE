@@ -386,9 +386,11 @@ fn any_of_sites(sites: Vec<String>) -> Option<QueryNode> {
     (!sites.is_empty()).then(|| QueryNode::Or(sites.into_iter().map(QueryNode::FilterSite).collect()))
 }
 
-/// Suggests narrowing the search by words that several of the best results,
-/// but not the query, have in their title or excerpt.
-fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
+/// Suggests narrower searches: `subjects` that begin with the query, subjects
+/// among the best results whose name contains it, and if those are few, the
+/// query with a word that several results, but not the query, have in their
+/// title or excerpt.
+fn related_searches(query: &str, results: &[ApiResult], subjects: Vec<String>) -> Vec<String> {
     const MAX_RELATED: usize = 6;
     // Common in any text, and no help in narrowing down a search.
     const FILLER: &[&str] = &[
@@ -402,6 +404,24 @@ fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
         return Vec::new();
     }
     let query_words: HashSet<String> = crate::text::words(query).map(|(_, word)| crate::text::normalize(word)).collect();
+    let mut related = subjects;
+    for result in results {
+        let title = crate::text::normalize(&result.title);
+        let end = [" - ", " | ", " ("].iter().filter_map(|end| title.find(end)).min().unwrap_or(title.len());
+        let subject = title[..end].trim();
+        let words: Vec<&str> = subject.split_whitespace().collect();
+        if words.len() > query_words.len()
+            && words.len() <= query_words.len() + 3
+            && query_words.iter().all(|word| words.contains(&word.as_str()))
+            && !related.iter().any(|known| known == subject)
+        {
+            related.push(subject.to_string());
+        }
+    }
+    related.truncate(MAX_RELATED);
+    if related.len() >= 3 {
+        return related;
+    }
     // Word -> (weight, number of results, first seen)
     let mut counts: HashMap<String, (usize, usize, usize)> = HashMap::new();
     for result in results {
@@ -431,11 +451,9 @@ fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
     // excerpts alone bring up too many filler words.
     let mut words: Vec<_> = counts.into_iter().filter(|(_, (weight, pages, _))| *pages >= 2 && weight > pages).collect();
     words.sort_by_key(|(_, (weight, _, order))| (std::cmp::Reverse(*weight), *order));
-    words
-        .into_iter()
-        .take(MAX_RELATED)
-        .map(|(word, _)| format!("{} {word}", query.trim()))
-        .collect()
+    let narrowed = words.into_iter().map(|(word, _)| format!("{} {word}", query.trim()));
+    related.extend(narrowed.take(MAX_RELATED - related.len()));
+    related
 }
 
 /// How a server is reachable, and what it may therefore show.
@@ -1055,7 +1073,8 @@ fn handle_request(
                             .map(|mode| search::SearchMode::from_query_param(mode))
                             .unwrap_or_default();
                         body.did_you_mean = suggesters.for_mode(index, mode).correct(&q);
-                        body.related = related_searches(&q, &body.results);
+                        let subjects = suggesters.for_mode(index, mode).continuations(&q, 3);
+                        body.related = related_searches(&q, &body.results, subjects);
                     }
                     let serialized = serde_json::to_string(&body).unwrap_or_default();
                     result_cache.put(cache_key, Arc::new(serialized.clone()));

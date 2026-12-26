@@ -10,10 +10,11 @@ get a preview address.
 | --- | --- |
 | `Dockerfile.vercel` | Compiles Nexus and packs it with the index into one image |
 | `.github/workflows/web-index.yml` | Builds the index and publishes it as the `web-index` release |
-| `hosted/topics.txt` | Encyclopedia articles on everyday subjects, one address per line |
+| `.github/workflows/articles.yml` | Once a month, picks the most read articles from Wikimedia's dumps and publishes them as the `articles` release |
+| `hosted/articles.py` | Reads those dumps and finds the official website of each subject in Wikidata |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
 | `hosted/nexus.toml` | Crawl limits, allowed sites and ranking |
-| `hosted/build-index.sh` | Runs the crawl; fails if fewer than 300 pages were indexed |
+| `hosted/build-index.sh` | Crawls, then adds the articles and official websites; fails if the index is too small |
 
 The server keeps nothing between requests, so the index is part of the image. It
 is built separately, because a crawl takes much longer than a deployment should:
@@ -21,6 +22,28 @@ the workflow runs every Monday, when a file in `hosted/` changes, or when starte
 by hand from the Actions tab. It then commits `hosted/index-date.txt`, which
 deploys the site with the new index. If a crawl or a
 deployment fails, the site stays as it was.
+
+Article texts are from the English Wikipedia (CC BY-SA 4.0), shortened, and every
+result links to its article. Official websites and their descriptions are from
+Wikidata (CC0).
+
+## API keys
+
+`POST /api/keys` hands out keys for programs and AI agents. Nexus stores none of
+them: a key is a random number signed with the secret in the environment variable
+`NEXUS_KEY_SECRET` (16 characters or more), so any server with the same secret
+recognizes it. Without the variable a public server offers no keys. Changing it
+invalidates every key; there is no way to revoke a single one.
+
+To replace the secret, remove the variable from the Vercel project, add a new
+one and redeploy:
+
+```sh
+openssl rand -hex 32 | vercel env add NEXUS_KEY_SECRET production
+```
+
+Limits are counted by each running server, so a site running on several allows a
+little more than stated.
 
 ## Public mode
 
@@ -44,13 +67,13 @@ link to *What's new*.
 
 ## Adding pages
 
-Add addresses to `hosted/topics.txt` (Wikipedia articles) or `hosted/seeds.txt`,
-and the domain to `allowed_domains` in `hosted/nexus.toml`. To try it locally:
+Add addresses to `hosted/seeds.txt` and the domain to `allowed_domains` in `hosted/nexus.toml`. To try it locally:
 
 ```sh
-mkdir /tmp/data
+mkdir /tmp/data /tmp/import
+gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/import
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
 cp hosted/*.txt /tmp
-NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data
+NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000
 target/release/nexus serve --public --config /tmp/nexus.toml
 ```

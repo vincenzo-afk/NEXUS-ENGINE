@@ -127,6 +127,14 @@ nexus search "documentation" --mode web --limit 10
 
 The crawler’s defaults include `robots.txt` handling, a per-domain request delay, retry limits, response-size limits, and a per-domain page budget. Avoid `--ignore-robots` except for infrastructure you control. [2] [5]
 
+### Import pages in bulk
+
+```bash
+nexus import pages.jsonl
+```
+
+Each line is a JSON object with `url`, `title` and `text`, and optionally `aliases` (other names), `weight` (popularity) and `updated` (UNIX seconds). Run it after `crawl` and `pagerank`.
+
 ### Search across both sources
 
 ```bash
@@ -178,6 +186,10 @@ nexus serve --bind 127.0.0.1:8080
 | --- | --- | --- |
 | `GET` | `/health` | Reports index and service health. |
 | `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites. |
+| `POST` | `/api/keys` | Creates an API key. |
+| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 100), `page` and `site`. |
+| `GET` | `/api/v1/page?url=...` | Returns the stored text of a result; needs a key. |
+| `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search` and `read_page`. A key is optional. |
 | `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
 | `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
@@ -195,6 +207,18 @@ curl --get 'http://127.0.0.1:8080/search' \
 curl --get 'http://127.0.0.1:8080/suggest' \
   --data-urlencode 'prefix=rust'
 ```
+
+### API keys and AI agents
+
+Choose *API for AI agents* at the bottom of the web interface, or:
+
+```bash
+key=$(curl -s -X POST http://127.0.0.1:8080/api/keys | jq -r .key)
+curl -H "Authorization: Bearer $key" 'http://127.0.0.1:8080/api/v1/search?q=solar+eclipse&limit=5'
+```
+
+A key allows 120 requests a minute. Agents that support MCP can instead connect to
+`http://127.0.0.1:8080/mcp`. See [docs/hosting.md](docs/hosting.md#api-keys) for keys on a public server.
 
 The HTTP API applies bounded request processing and has configurable rate limiting, authentication, and CORS behavior. Public deployments should terminate TLS and introduce an appropriate reverse proxy or gateway rather than directly exposing the native development-oriented server. [3] [5]
 

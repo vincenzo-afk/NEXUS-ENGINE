@@ -43,7 +43,7 @@ pub fn extract_zip(bytes: &[u8]) -> ExtractedText {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let Ok(name) = entry.name().map(|name| name.to_string()) else { continue };
         out.push_str(&name);
         out.push('\n');
 
