@@ -400,17 +400,25 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
 fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
     const LOOK_AT: usize = 400;
     // Less than for having it as the title, whatever else that adds up to.
-    const BOOST: f32 = 3.0;
+    const BOOST: f32 = 4.0;
     if ranked.len() > LOOK_AT {
         ranked.select_nth_unstable_by(LOOK_AT, best_first);
     }
     let terms = || evaluator.terms.iter().map(|term| term.forms.as_slice());
     for result in ranked.iter_mut().take(LOOK_AT) {
-        let Some(web) = result.web.filter(|_| !result.title_is_query && result.missing.is_empty()) else { continue };
+        let Some(web) = result.web.filter(|web| {
+            !result.title_is_query && result.missing.is_empty() && !web.meta_description.is_empty()
+        }) else {
+            continue;
+        };
         // "Language (logic)" is what a formal language is called in one field;
         // it is not what "language" means.
-        let mut names = web.meta_description.lines().filter(|name| !name.contains('('));
-        if names.any(|name| title_is_query(&name.to_lowercase(), terms())) {
+        let description = web.meta_description.to_lowercase();
+        let mut names = description.lines().filter(|name| {
+            // Most names fail here, and splitting each into words is slow.
+            !name.contains('(') && terms().next().is_some_and(|forms| forms.iter().any(|form| name.contains(form)))
+        });
+        if names.any(|name| title_is_query(name, terms())) {
             result.title_is_query = true;
             let boost = (BOOST / result.explanation.filename_boost).max(1.0);
             result.explanation.filename_boost *= boost;
@@ -440,15 +448,16 @@ fn as_site_name(query: &QueryNode) -> Option<String> {
 
 /// Whether `page` is the home page of the site called `name`.
 fn is_home_of(page: &WebPageMeta, name: &str) -> bool {
+    let rest = page.url.split_once("://").map_or("", |(_, rest)| rest);
+    if rest.find('/').is_some_and(|slash| slash + 1 != rest.len()) {
+        return false;
+    }
     let site = crate::webdoc::site_of(&page.domain);
     let is_named = |domain: &str| {
         let letters = domain.chars().filter(|c| c.is_alphanumeric());
         letters.eq(name.chars())
     };
-    let rest = page.url.split_once("://").map_or("", |(_, rest)| rest);
-    let is_home = rest.find('/').map_or(true, |slash| slash + 1 == rest.len());
-    is_home
-        && (is_named(site.split('.').next().unwrap_or_default()) || is_named(site) || is_named(&page.domain))
+    is_named(site.split('.').next().unwrap_or_default()) || is_named(site) || is_named(&page.domain)
 }
 
 /// Someone who types the name of a site wants the site.
@@ -516,30 +525,43 @@ fn names_a_site(query: &QueryNode) -> bool {
 /// are, and each further one counts for less, so that nearly as good results
 /// from other sites come first. Nothing is dropped. An encyclopedia has one
 /// page per subject rather than many on the same, so it is held back less.
-fn spread_sites(ranked: &mut Vec<Ranked>, preferred: &[String]) {
+fn spread_sites(ranked: &mut [Ranked], preferred: &[String]) {
     const FULL_SCORE_RESULTS: i32 = 2;
     const FURTHER_RESULT_FACTOR: f32 = 0.6;
     const FURTHER_ARTICLE_FACTOR: f32 = 0.95;
     // Far down the list, relevance decides again.
     const LEAST_FACTOR: f32 = 0.1;
     const LEAST_ARTICLE_FACTOR: f32 = 0.6;
-    ranked.sort_unstable_by(best_first);
+    // Nobody notices the exact order after the first hundred pages, and
+    // sorting every match of a common word takes longer than finding them.
+    const COUNTED: usize = 1000;
+    if ranked.len() > COUNTED {
+        ranked.select_nth_unstable_by(COUNTED, best_first);
+    }
+    let (best, rest) = ranked.split_at_mut(COUNTED.min(ranked.len()));
+    best.sort_unstable_by(best_first);
+    let is_preferred =
+        |web: &WebPageMeta| preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site));
+    let factors = |site: &str| match site {
+        "wikipedia.org" => (FURTHER_ARTICLE_FACTOR, LEAST_ARTICLE_FACTOR),
+        _ => (FURTHER_RESULT_FACTOR, LEAST_FACTOR),
+    };
     let mut seen: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
-    for result in ranked.iter_mut() {
-        let Some(web) = result.web else { continue };
-        if preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site)) {
-            continue;
-        }
+    for result in best {
+        let Some(web) = result.web.filter(|web| !is_preferred(web)) else { continue };
         let site = crate::webdoc::site_of(&web.domain);
         let count = seen.entry(site).or_insert(0);
         *count += 1;
         if *count > FULL_SCORE_RESULTS {
-            let (factor, least) = if site == "wikipedia.org" {
-                (FURTHER_ARTICLE_FACTOR, LEAST_ARTICLE_FACTOR)
-            } else {
-                (FURTHER_RESULT_FACTOR, LEAST_FACTOR)
-            };
+            let (factor, least) = factors(site);
             result.explanation.final_score *= factor.powi(*count - FULL_SCORE_RESULTS).max(least);
+        }
+    }
+    for result in rest {
+        let Some(web) = result.web.filter(|web| !is_preferred(web)) else { continue };
+        let site = crate::webdoc::site_of(&web.domain);
+        if seen.get(site).is_some_and(|count| *count >= FULL_SCORE_RESULTS) {
+            result.explanation.final_score *= factors(site).1;
         }
     }
 }

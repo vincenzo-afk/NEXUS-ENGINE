@@ -124,13 +124,20 @@ impl Autocomplete {
     /// accepts, so that suggestions for one source never reveal words that
     /// occur only in another.
     pub fn build_from(index: &Index, include: impl Fn(DocId) -> bool) -> Self {
+        // Reading the documents of every single word is slow, and only needed
+        // to leave some out.
+        let everything = index.store.iter().all(|(id, _)| include(id));
         let terms = index
             .vocabulary
             .sorted()
             .iter()
             .filter_map(|&id| {
                 let postings = index.inverted.postings_for(id)?;
-                let frequency = postings.doc_ids().iter().filter(|&&doc| include(doc)).count() as u32;
+                let frequency = if everything {
+                    postings.document_frequency()
+                } else {
+                    postings.doc_ids().iter().filter(|&&doc| include(doc)).count()
+                } as u32;
                 let term = index.vocabulary.term_for_id(id)?;
                 (frequency > 0).then(|| (term.into(), frequency))
             })

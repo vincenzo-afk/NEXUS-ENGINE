@@ -25,6 +25,7 @@ AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curat
 DUMPS = "https://dumps.wikimedia.org/other/cirrus_search_index/"
 TEXT_LENGTH = 1500
 SITES_FOR = 60000
+PLACE = re.compile(r"\b(country|state|city|town|village|municipality|province|county|district|capital|territory) (in|of|and)\b", re.I)
 ADULT = re.compile(r"\b(porn\w*|hentai|sex cam|escort agency|erotic)\b", re.I)
 
 
@@ -196,6 +197,9 @@ def select(count, own_sites, folder):
             # Languages and events have pages on them, not a site of their own.
             if title.lower() in known or re.search(r"^\d{4}\b|\blanguage$", title):
                 continue
+            # "India" asks about the country more than for its government.
+            if PLACE.search(site["text"][:80]):
+                site["weight"] /= 20
             site["text"] = site["text"].replace(".. Official website", ". Official website")
             print(json.dumps(site, ensure_ascii=False))
     with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:

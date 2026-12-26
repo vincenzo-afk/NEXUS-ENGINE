@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 /// Extra weight for a page that is about exactly what was asked: "Language"
 /// before "English language" when searching for language.
-const TITLE_IS_QUERY_BOOST: f32 = 2.0;
+const TITLE_IS_QUERY_BOOST: f32 = 3.0;
 
 /// How much higher a site ranks when the person searching prefers it: enough
 /// to lead among pages that match about as well, not to put a page that
