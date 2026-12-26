@@ -37,6 +37,10 @@ pub struct ExtractedContent {
     /// Text beside the main text: picture captions, tables, and blocks that
     /// are nothing but links, such as "see also" lists.
     pub asides: Vec<String>,
+    /// The main text in the order of the page, for reading: headings start
+    /// with `#`, list entries with `-`, table cells are separated by `|` and
+    /// code keeps its lines.
+    pub outline: Vec<String>,
     /// `alt` text of every `<img>` with non-empty alt text.
     pub image_alt_texts: Vec<String>,
     /// Outbound `<a href="...">` links found anywhere in the document.
@@ -66,6 +70,23 @@ impl ExtractedContent {
             .filter(|block| !block.is_empty())
             .collect::<Vec<_>>()
             .join(" \n ")
+    }
+
+    /// The same page for people and programs to read. The title comes first,
+    /// and what is not part of the main text last.
+    pub fn readable_text(&self) -> String {
+        let mut lines = vec![self.title.as_str()];
+        let described = self.outline.iter().take(5).any(|line| line.contains(self.meta_description.as_str()));
+        if !described {
+            lines.push(&self.meta_description);
+        }
+        lines.extend(self.outline.iter().map(String::as_str));
+        let plain = |line: &String| line.trim_start_matches("- ").replace(" | ", " ");
+        let shown: std::collections::HashSet<String> = self.outline.iter().map(plain).collect();
+        let rest = self.asides.iter().chain(&self.image_alt_texts);
+        lines.extend(rest.filter(|line| !shown.contains(*line)).map(String::as_str));
+        lines.retain(|line| !line.is_empty());
+        lines.join("\n")
     }
 }
 
@@ -98,7 +119,7 @@ const NOISE_HINTS: &[&str] = &[
 /// tables of contents, footnotes, maintenance notices.
 const NOISE_CLASSES: &[&str] = &[
     "toc", "navbox", "reflist", "reference", "references", "refbegin", "hatnote", "catlinks", "ambox",
-    "mw-editsection", "mw-jump-link",
+    "mw-editsection", "mw-jump-link", "headerlink", "viewcode-link",
 ];
 
 /// Elements that start a new block of text. Everything else is part of the
@@ -209,26 +230,79 @@ pub fn extract(html: &str) -> ExtractedContent {
     result
 }
 
+/// Stands between two cells of a table row until the row is complete.
+const CELL: char = '\u{1f}';
+
 /// Text collected since the last block boundary.
 #[derive(Default)]
 struct Block {
     text: String,
     /// How many bytes of `text` are inside links.
     linked: usize,
+    /// Whether this begins a list entry.
+    is_item: bool,
+    /// Whether this is a term that is explained next, such as a function.
+    is_term: bool,
+}
+
+/// How many elements of each kind the current text is inside of.
+#[derive(Default)]
+struct Inside {
+    headings: usize,
+    asides: usize,
+    links: usize,
+    code: usize,
+}
+
+impl Inside {
+    fn count(&mut self, tag: &str, change: isize) {
+        let counts = [
+            (&mut self.headings, is_heading(tag)),
+            (&mut self.asides, is_aside(tag)),
+            (&mut self.links, tag == "a"),
+            (&mut self.code, tag == "pre"),
+        ];
+        for (count, _) in counts.into_iter().filter(|(_, applies)| *applies) {
+            *count = count.saturating_add_signed(change);
+        }
+    }
 }
 
 impl Block {
-    fn finish(&mut self, is_heading: bool, is_aside: bool, result: &mut ExtractedContent) {
-        let text = collapse_whitespace(&self.text);
-        let only_links = self.linked * 10 >= self.text.trim().len() * 9;
-        self.text.clear();
-        self.linked = 0;
-        if is_heading {
-            if !text.is_empty() {
-                result.headings.push(text);
-            }
-        } else if text.split_whitespace().nth(2).is_some() {
-            let blocks = if is_aside || only_links { &mut result.asides } else { &mut result.paragraphs };
+    fn finish(&mut self, inside: &Inside, result: &mut ExtractedContent) {
+        let raw = std::mem::take(&mut self.text);
+        let text = collapse_whitespace(&raw.replace(CELL, " "));
+        let only_links = std::mem::take(&mut self.linked) * 10 >= raw.trim().len() * 9;
+        if text.is_empty() {
+            return;
+        }
+        let is_item = std::mem::take(&mut self.is_item);
+        let is_term = std::mem::take(&mut self.is_term);
+        let is_long = text.split_whitespace().nth(2).is_some();
+        // "asyncio.sleep(delay)" is worth finding, "Share" is not.
+        let is_name = is_term && text.contains(['(', '.', '_']);
+        let cells: Vec<String> = raw.split(CELL).map(collapse_whitespace).filter(|cell| !cell.is_empty()).collect();
+        let line = if inside.headings > 0 {
+            Some(format!("## {text}"))
+        } else if inside.code > 0 {
+            Some(format!("```\n{}\n```", raw.replace(CELL, " ").trim_matches('\n').trim_end()))
+        } else if cells.len() > 1 {
+            Some(cells.join(" | "))
+        } else if only_links && !is_term {
+            None
+        } else if is_item {
+            Some(format!("- {text}"))
+        } else {
+            (is_long || is_term).then(|| text.clone())
+        };
+        if let Some(line) = line.filter(|line| result.outline.last() != Some(line)) {
+            result.outline.push(line);
+        }
+        if inside.headings > 0 {
+            result.headings.push(text);
+        } else if is_long || is_name {
+            let is_aside = inside.asides > 0 || only_links || !is_long;
+            let blocks = if is_aside { &mut result.asides } else { &mut result.paragraphs };
             if blocks.last() != Some(&text) {
                 blocks.push(text);
             }
@@ -241,14 +315,14 @@ impl Block {
 /// Walks the tree without recursion, as pages can nest arbitrarily deep.
 fn collect_text(document: &Html, result: &mut ExtractedContent) {
     let mut block = Block::default();
-    let (mut headings, mut asides, mut links) = (0usize, 0usize, 0usize);
+    let mut inside = Inside::default();
     let mut node = document.tree.root();
     loop {
         let mut skipped = false;
         match node.value() {
             Node::Text(text) => {
                 block.text.push_str(text);
-                if links > 0 {
+                if inside.links > 0 {
                     block.linked += text.trim().len();
                 }
             }
@@ -256,14 +330,18 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
                 let tag = element.name();
                 if is_noise(element) {
                     skipped = true;
-                } else if BLOCK_TAGS.contains(&tag) {
-                    block.finish(headings > 0, asides > 0, result);
-                    headings += usize::from(is_heading(tag));
-                    asides += usize::from(is_aside(tag));
-                } else if matches!(tag, "br" | "td" | "th") {
-                    block.text.push(' ');
-                } else if tag == "a" {
-                    links += 1;
+                } else {
+                    match tag {
+                        _ if BLOCK_TAGS.contains(&tag) => {
+                            block.finish(&inside, result);
+                            block.is_item |= tag == "li";
+                            block.is_term = tag == "dt";
+                        }
+                        "br" => block.text.push(if inside.code > 0 { '\n' } else { ' ' }),
+                        "td" | "th" => block.text.push(CELL),
+                        _ => {}
+                    }
+                    inside.count(tag, 1);
                 }
             }
             _ => {}
@@ -279,12 +357,10 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
             if let (false, Node::Element(element)) = (skipped, node.value()) {
                 let tag = element.name();
                 if BLOCK_TAGS.contains(&tag) {
-                    block.finish(headings > 0, asides > 0, result);
-                    headings -= usize::from(is_heading(tag));
-                    asides -= usize::from(is_aside(tag));
-                } else if tag == "a" {
-                    links -= 1;
+                    block.finish(&inside, result);
+                    block.is_item &= tag != "li";
                 }
+                inside.count(tag, -1);
             }
             skipped = false;
             if let Some(next) = node.next_sibling() {
@@ -294,7 +370,7 @@ fn collect_text(document: &Html, result: &mut ExtractedContent) {
             match node.parent() {
                 Some(parent) => node = parent,
                 None => {
-                    block.finish(false, false, result);
+                    block.finish(&Inside::default(), result);
                     return;
                 }
             }
@@ -329,7 +405,9 @@ fn is_noise(element: &scraper::node::Element) -> bool {
     let class = element.attr("class").unwrap_or_default().to_lowercase();
     let id = element.attr("id").unwrap_or_default().to_lowercase();
     NOISE_HINTS.iter().any(|hint| class.contains(hint) || id.contains(hint))
-        || class.split_whitespace().any(|name| NOISE_CLASSES.contains(&name))
+        // Sphinx, which makes the documentation of Python and much else, calls
+        // every link a "reference". Those are words of their sentence.
+        || class.split_whitespace().any(|name| NOISE_CLASSES.contains(&name) && !(tag == "a" && name == "reference"))
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -464,5 +542,25 @@ mod tests {
         let depth = 3_000;
         let html = format!("{}deep text in here{}", "<div>".repeat(depth), "</div>".repeat(depth));
         assert_eq!(extract(&html).paragraphs, ["deep text in here"]);
+    }
+
+    #[test]
+    fn keeps_the_names_in_documentation() {
+        let content = extract(
+            r##"<title>Tasks</title><body><h1>Tasks<a class="headerlink" href="#t">¶</a></h1>
+            <p>Use <a class="reference internal" href="#x"><code>asyncio.gather()</code></a> to run them.</p>
+            <pre>async def main():
+    await sleep(1)</pre>
+            <dl><dt>asyncio.sleep(delay)</dt><dd>Waits for a while.</dd></dl>
+            <ul><li><p>First of the points</p></li><li>Two</li><li><a href="/">Only a link here</a></li></ul>
+            <table><tr><th>Name</th><th>Size</th></tr><tr><td>Pluto</td><td>small</td></tr></table></body>"##,
+        );
+        assert_eq!(
+            content.readable_text(),
+            "Tasks\n## Tasks\nUse asyncio.gather() to run them.\n```\nasync def main():\n    await sleep(1)\n```\n\
+            asyncio.sleep(delay)\nWaits for a while.\n- First of the points\n- Two\nName | Size\nPluto | small\nOnly a link here"
+        );
+        let indexed = content.indexable_text();
+        assert!(indexed.contains("Use asyncio.gather() to run") && indexed.contains("asyncio.sleep(delay)"), "{indexed}");
     }
 }

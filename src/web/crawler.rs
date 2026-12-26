@@ -310,6 +310,8 @@ impl WebCrawler {
             let mut page_spam_score: f32 = 0.0;
             let mut page_policy_flag: Option<crate::webdoc::PolicyFlagRecord> = None;
 
+            // What is saved for reading, if it differs from what is indexed.
+            let mut readable_text: Option<String> = None;
             let (indexable_text, discovered_links, title, meta_description, lang, author, feed_urls) =
                 match format {
                     DocumentFormat::Html => {
@@ -356,6 +358,7 @@ impl WebCrawler {
                             .filter_map(|href| canonical::resolve(&base, href))
                             .map(|u| u.to_string())
                             .collect();
+                        readable_text = Some(extracted.readable_text());
                         (
                             extracted.indexable_text(),
                             links,
@@ -535,7 +538,7 @@ impl WebCrawler {
                 content: indexable_text.clone(),
             };
             let doc_id = index.index_document(document);
-            content_cache.store(doc_id, &indexable_text)?;
+            content_cache.store(doc_id, readable_text.as_ref().unwrap_or(&indexable_text))?;
 
             let web_meta = WebPageMeta {
                 url: entry.url.clone(),

@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.6.2",
+    "date": "2026-12-27",
+    "changes": [
+      "AI agents get the passage of each page that fits their question best, with its date and length, and can ask for up to five.",
+      "They can read only the parts of a page about something, several pages at once, and long pages to the end.",
+      "Replies for agents are shorter, and can be Markdown.",
+      "Excerpts under results show the words you searched for together, where a page has them together.",
+      "Function names in documentation are found again, and saved pages keep their headings, lists, tables and code."
+    ]
+  },
+  {
     "version": "0.6.1",
     "date": "2026-12-26",
     "changes": [
