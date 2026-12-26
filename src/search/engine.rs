@@ -480,6 +480,9 @@ const ADULT_FACTOR: f32 = 0.2;
 /// How much a title that needs a qualifier in brackets counts.
 const QUALIFIED_TITLE_FACTOR: f32 = 0.6;
 
+/// How much a page counts whose title has none of the words searched for.
+const OFF_TITLE_FACTOR: f32 = 0.5;
+
 /// Someone who types the name of a site wants the site.
 const HOME_PAGE_BOOST: f32 = 3.0;
 
@@ -736,11 +739,18 @@ fn rank<'a>(
         let mut bm25 = 0.0;
         let mut filename_match = !hits.is_empty();
         let mut url_match = false;
+        let mut title_weight = 0.0;
+        let mut hit_weight = 0.0;
         let (name, path) = index.store.lowercase_names(doc_id).unwrap_or_default();
         for hit in hits {
             let term = &terms[hit.term as usize];
             bm25 += scorer.term_score(term.weight, hit.frequency, length_norm);
-            filename_match = filename_match && term.is_in(name);
+            let in_title = term.is_in(name);
+            filename_match = filename_match && in_title;
+            hit_weight += term.weight;
+            if in_title {
+                title_weight += term.weight;
+            }
             url_match = url_match || term.is_in(path);
         }
         let title_is_query = missing.is_empty()
@@ -760,6 +770,11 @@ fn rank<'a>(
         };
         if !missing.is_empty() {
             explanation.final_score *= coverage * coverage;
+        }
+        // The Titanic was the largest liner on the ocean, but is not what
+        // "largest ocean" is about.
+        if web.is_some() && hit_weight > 0.0 {
+            explanation.final_score *= OFF_TITLE_FACTOR + (1.0 - OFF_TITLE_FACTOR) * title_weight / hit_weight;
         }
         // "The Child (2026 film)" says itself that it is not what "child"
         // usually means.

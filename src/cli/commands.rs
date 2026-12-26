@@ -978,13 +978,14 @@ fn run_crawl_pass(
     );
 
     println!(
-        "crawl complete in {:.2}s: {} fetched, {} indexed, {} unchanged, {} duplicate, {} robots-blocked, {} domain-budget-blocked, {} feeds discovered, {} new links discovered",
+        "crawl complete in {:.2}s: {} fetched, {} indexed, {} unchanged, {} duplicate, {} robots-blocked, {} filtered as unsafe, {} domain-budget-blocked, {} feeds discovered, {} new links discovered",
         started.elapsed().as_secs_f32(),
         report.pages_fetched,
         report.pages_indexed,
         report.pages_unchanged,
         report.pages_skipped_duplicate,
         report.pages_skipped_robots,
+        report.pages_skipped_unsafe,
         report.pages_skipped_domain_budget,
         report.feeds_discovered,
         report.links_discovered,
