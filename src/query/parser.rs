@@ -51,6 +51,11 @@ fn without_asking(node: QueryNode) -> QueryNode {
             words.pop();
             QueryNode::And(words)
         }
+        // Good pages on "best indian movies" don't call themselves that.
+        QueryNode::And(mut words) if words.len() > 2 && is(words.first(), &["best", "top"]) => {
+            words.remove(0);
+            QueryNode::And(words)
+        }
         node => node,
     }
 }
@@ -335,6 +340,8 @@ mod tests {
         let parsed = format!("{:?}", parse("how do vaccines work").unwrap());
         assert!(parsed.contains("vaccines") && !parsed.contains("work"), "{parsed}");
         assert!(format!("{:?}", parse("work life balance").unwrap()).contains("work"));
+        assert!(!format!("{:?}", parse("best indian movies").unwrap()).contains("best"));
+        assert!(format!("{:?}", parse("best buy").unwrap()).contains("best"));
         assert!(format!("{:?}", parse("how work").unwrap()).contains("work"));
     }
 

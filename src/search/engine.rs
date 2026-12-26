@@ -334,7 +334,7 @@ fn search_with_personalization(
 
     let mut ranked = rank(index, query, config, &evaluator, &matches, clicks, mode, ctx, now_unix);
     if ranked.iter().any(|result| result.web.is_some()) {
-        favour_other_names(&mut ranked, &evaluator);
+        favour_other_names(&mut ranked, &title_words(query, &evaluator));
     }
     if let Some(order) = evaluator.word_order(query) {
         favour_word_order(&mut ranked, &order);
@@ -397,15 +397,21 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
 /// Raises pages known by exactly what was searched for under another name:
 /// "ipl" is the Indian Premier League. Imported pages list such names in
 /// their description, one per line.
-fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
+fn favour_other_names(ranked: &mut [Ranked], words: &[Vec<&str>]) {
     const LOOK_AT: usize = 400;
     // Less than for having it as the title, whatever else that adds up to.
     const BOOST: f32 = 4.0;
     if ranked.len() > LOOK_AT {
         ranked.select_nth_unstable_by(LOOK_AT, best_first);
     }
-    let terms = || evaluator.terms.iter().map(|term| term.forms.as_slice());
+    let terms = || words.iter().map(Vec::as_slice);
+    let wants_adult = words.iter().flatten().any(|word| ADULT.contains(word));
     for result in ranked.iter_mut().take(LOOK_AT) {
+        let title = result.metadata.file_name.to_lowercase();
+        let mut title_words = title.split(|c: char| !c.is_alphanumeric());
+        if result.web.is_some() && !wants_adult && title_words.any(|word| ADULT.contains(&word)) {
+            result.explanation.final_score *= ADULT_FACTOR;
+        }
         let Some(web) = result.web.filter(|web| {
             !result.title_is_query && result.missing.is_empty() && !web.meta_description.is_empty()
         }) else {
@@ -463,8 +469,30 @@ fn is_home_of(page: &WebPageMeta, name: &str) -> bool {
     is_named(site.split('.').next().unwrap_or_default()) || is_named(site) || is_named(&page.domain)
 }
 
+/// Subjects nobody should come across who did not ask for them: "children"
+/// must not lead to pages on their abuse.
+const ADULT: &[&str] = &[
+    "erotic", "erotica", "hentai", "incest", "nude", "nudity", "orgasm", "pedophilia", "porn", "pornographic",
+    "pornography", "prostitution", "rape", "sex", "sexual", "sexuality",
+];
+const ADULT_FACTOR: f32 = 0.2;
+
+/// How much a title that needs a qualifier in brackets counts.
+const QUALIFIED_TITLE_FACTOR: f32 = 0.6;
+
 /// Someone who types the name of a site wants the site.
 const HOME_PAGE_BOOST: f32 = 3.0;
+
+/// For each word of the query, how it can be written in a title that is just
+/// what was searched for.
+fn title_words<'a>(query: &QueryNode, evaluator: &Evaluator<'a>) -> Vec<Vec<&'a str>> {
+    let typed = crate::query::collect_terms(query);
+    let words = evaluator.terms.iter().map(|term| {
+        let Some(word) = term.forms.iter().find(|form| typed.contains(**form)) else { return term.forms.clone() };
+        term.forms.iter().copied().filter(|form| !crate::text::is_synonym(word, form)).collect()
+    });
+    words.collect()
+}
 
 /// Whether a lowercase page title consists of exactly the query's words, not
 /// counting a site name after a separator ("language - wikipedia") or a
@@ -655,6 +683,7 @@ fn rank<'a>(
     };
     let total_weight: f32 = evaluator.optional.iter().map(optional_weight).sum();
     let site_name = as_site_name(query);
+    let title_words = title_words(query, evaluator);
     let wants_boilerplate = evaluator.terms.iter().any(|t| t.forms.iter().any(|f| BOILERPLATE.contains(f)));
     let query_vector = if config.vector_weight > 0.0 {
         crate::vector::query_vector(index, &crate::query::collect_terms(query))
@@ -713,7 +742,7 @@ fn rank<'a>(
         }
         let title_is_query = missing.is_empty()
             && filename_match
-            && title_is_query(name, evaluator.terms.iter().map(|term| term.forms.as_slice()));
+            && title_is_query(name, title_words.iter().map(Vec::as_slice));
         let Some(mut explanation) = scorer.score(&Candidate {
             doc_id,
             metadata,
@@ -728,6 +757,12 @@ fn rank<'a>(
         };
         if !missing.is_empty() {
             explanation.final_score *= coverage * coverage;
+        }
+        // "The Child (2026 film)" says itself that it is not what "child"
+        // usually means.
+        if title_is_query && web.is_some() && name.contains(" (") {
+            explanation.filename_boost *= QUALIFIED_TITLE_FACTOR;
+            explanation.final_score *= QUALIFIED_TITLE_FACTOR;
         }
         if web.is_some() && !wants_boilerplate && is_boilerplate(path) {
             explanation.final_score *= BOILERPLATE_FACTOR;
@@ -1129,6 +1164,16 @@ mod tests {
         let found = parse_and_search(&index, "capital of india", SearchMode::Web).results;
         assert_eq!(found[0].file_name, "Two");
         assert!(found[0].score > found[1].score * 1.4);
+    }
+
+    #[test]
+    fn adult_subjects_only_show_up_first_when_asked_for() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.org/1", "Child pornography", "child pornography child child");
+        index_web(&mut index, "https://b.org/2", "Growing up", "how a child grows up in a family over the years");
+        let first = |query: &str| parse_and_search(&index, query, SearchMode::Web).results[0].file_name.clone();
+        assert_eq!(first("child"), "Growing up");
+        assert_eq!(first("child pornography"), "Child pornography");
     }
 
     #[test]

@@ -40,10 +40,51 @@ const NOT_PLURAL: &[&str] = &[
     "always", "james", "mars", "news", "perhaps", "series", "species", "texas", "wales",
 ];
 
+/// Words that mean the same in nearly every search.
+const SAME: &[&[&str]] = &[
+    &["movie", "film"],
+    &["biggest", "largest"],
+    &["tallest", "highest"],
+    &["quickest", "fastest"],
+    &["car", "automobile"],
+    &["bike", "bicycle"],
+    &["plane", "airplane", "aeroplane"],
+    &["doctor", "physician"],
+    &["lawyer", "attorney"],
+    &["tv", "television"],
+    &["photo", "photograph"],
+    &["maths", "math", "mathematics"],
+    &["inventor", "invented", "invention"],
+    &["founder", "founded"],
+    &["discoverer", "discovered", "discovery"],
+];
+
+/// Other words that find what `word` is about: its other number, and words
+/// with the same meaning in both numbers.
+pub fn other_forms(word: &str) -> Vec<String> {
+    let mut forms = other_number(word);
+    let means_word = |same: &str| same == word || forms.iter().any(|form| form == same);
+    let Some(group) = SAME.iter().find(|group| group.iter().any(|same| means_word(same))) else { return forms };
+    for same in group.iter().filter(|same| **same != word) {
+        for form in std::iter::once(same.to_string()).chain(other_number(same)) {
+            if form != word && !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
+}
+
+/// Whether `form`, one of the [`other_forms`] of `word`, is merely a synonym.
+/// A film called "Car" is not what "automobile" asks for.
+pub fn is_synonym(word: &str, form: &str) -> bool {
+    word != form && !other_number(word).iter().any(|number| number == form)
+}
+
 /// The other number of `word`: its plurals if it is a singular, its
 /// singulars if it is a plural. Guesses, some of which are not words.
 /// `word` must already be normalized.
-pub fn other_forms(word: &str) -> Vec<String> {
+fn other_number(word: &str) -> Vec<String> {
     if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_lowercase()) || NOT_PLURAL.contains(&word) {
         return Vec::new();
     }
@@ -89,6 +130,16 @@ pub fn other_forms(word: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_words_with_the_same_meaning() {
+        let forms = other_forms("movies");
+        assert!(["movie", "film", "films"].iter().all(|form| forms.iter().any(|f| f == form)), "{forms:?}");
+        assert!(other_forms("tallest").contains(&"highest".to_string()));
+        assert!(!other_forms("films").contains(&"films".to_string()));
+        assert!(!other_forms("film").contains(&"car".to_string()));
+        assert!(is_synonym("movies", "film") && !is_synonym("children", "child"));
+    }
 
     #[test]
     fn singular_and_plural_find_each_other() {
