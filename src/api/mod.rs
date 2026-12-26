@@ -381,7 +381,9 @@ fn related_searches(query: &str, results: &[ApiResult]) -> Vec<String> {
             }
         }
     }
-    let mut words: Vec<_> = counts.into_iter().filter(|(_, (_, pages, _))| *pages >= 2).collect();
+    // Weight above the page count means at least one title has the word;
+    // excerpts alone bring up too many filler words.
+    let mut words: Vec<_> = counts.into_iter().filter(|(_, (weight, pages, _))| *pages >= 2 && weight > pages).collect();
     words.sort_by_key(|(_, (weight, _, order))| (std::cmp::Reverse(*weight), *order));
     words
         .into_iter()
