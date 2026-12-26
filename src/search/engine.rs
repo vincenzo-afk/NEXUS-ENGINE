@@ -428,10 +428,13 @@ fn favour_other_names(ranked: &mut [Ranked], evaluator: &Evaluator) {
 }
 
 /// The plain words of a query written as one, the way site names are:
-/// "chat gpt" is chatgpt.com, and "claude.ai" is what it says.
+/// "chat gpt" is chatgpt.com, and "claude.ai" is what it says. Words for going
+/// there are not part of the name: "instagram login".
 fn as_site_name(query: &QueryNode) -> Option<String> {
+    const GOING_THERE: &[&str] = &["login", "signin", "website", "homepage"];
     fn collect(node: &QueryNode, name: &mut String) -> bool {
         match node {
+            QueryNode::Term(word) if GOING_THERE.contains(&word.as_str()) => {}
             QueryNode::Term(word) => name.push_str(word),
             QueryNode::Phrase(words) => words.iter().for_each(|word| name.push_str(word)),
             QueryNode::And(children) => return children.iter().all(|child| collect(child, name)),
@@ -1114,6 +1117,8 @@ mod tests {
         assert!(!is_home_of(&page("https://chatgpt.com/pricing"), "chatgpt"));
         assert!(!is_home_of(&page("https://example.com/"), "chatgpt"));
         assert_eq!(name("chat*"), None);
+        assert_eq!(name("Instagram login").unwrap(), "instagram");
+        assert_eq!(name("login"), None);
     }
 
     #[test]
