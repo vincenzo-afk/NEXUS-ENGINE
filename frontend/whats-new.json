@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.6.3",
+    "date": "2026-12-27",
+    "changes": [
+      "Better first results for questions: pages that begin with the answer, such as Paris for \"capital of france\", now come before pages that only mention it.",
+      "Searches with wrote, painted, composed or fly also find written, author, painter, composer and flight."
+    ]
+  },
+  {
     "version": "0.6.2",
     "date": "2026-12-27",
     "changes": [

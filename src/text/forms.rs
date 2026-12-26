@@ -57,6 +57,10 @@ const SAME: &[&[&str]] = &[
     &["inventor", "invented", "invention"],
     &["founder", "founded"],
     &["discoverer", "discovered", "discovery"],
+    &["author", "writer", "wrote", "written"],
+    &["painter", "painted", "painting"],
+    &["composer", "composed"],
+    &["fly", "flight", "flying"],
 ];
 
 /// Other words that find what `word` is about: its other number, and words

@@ -340,6 +340,7 @@ fn search_with_personalization(
     }
     if let Some(order) = evaluator.word_order(query) {
         favour_word_order(&mut ranked, &order);
+        favour_definitions(&mut ranked, &order);
     }
     if mode == SearchMode::Both {
         dedupe_hybrid_cross_source(index, &mut ranked, config.hybrid_dedup_min_similarity);
@@ -393,6 +394,30 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
     }
     for result in ranked.iter_mut().take(LOOK_AT) {
         let boost = 1.0 + BOOST * order.kept_by(result.doc_id);
+        result.explanation.exact_match_boost *= boost;
+        result.explanation.final_score *= boost;
+    }
+}
+
+/// Raises pages that begin with what was searched for. "Paris is the capital
+/// of France" is how the page on Paris starts; others only mention somewhere
+/// that France has a capital.
+fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
+    const LOOK_AT: usize = 60;
+    const BOOST: f32 = 0.75;
+    /// About two sentences. The sooner everything is said, the better.
+    const OPENING_WORDS: f32 = 50.0;
+    if ranked.len() > LOOK_AT {
+        ranked.select_nth_unstable_by(LOOK_AT, best_first);
+    }
+    for result in ranked.iter_mut().take(LOOK_AT) {
+        if result.web.is_none() || !result.missing.is_empty() {
+            continue;
+        }
+        // The text of a web page starts with its title, which counts already.
+        let title = crate::text::words(&result.metadata.file_name).count() as u32;
+        let Some(read) = order.all_said_within(result.doc_id, title) else { continue };
+        let boost = 1.0 + BOOST * (1.0 - read as f32 / OPENING_WORDS).max(0.0);
         result.explanation.exact_match_boost *= boost;
         result.explanation.final_score *= boost;
     }
@@ -2019,5 +2044,20 @@ mod tests {
         index_web(&mut index, "https://c.org/3", "Comparison", "c++ and c# compared");
         assert_eq!(parse_and_search(&index, "c++", SearchMode::Web).results[0].file_name, "C++");
         assert_eq!(parse_and_search(&index, "c++ vs c#", SearchMode::Web).results[0].file_name, "Comparison");
+    }
+
+    #[test]
+    fn pages_that_begin_with_the_answer_come_first() {
+        let mut index = Index::new();
+        let filler = "Many other things happened there over the years. ".repeat(12);
+        let other = format!("{filler} France kept its capital. {filler}");
+        index_web(&mut index, "https://a.example/a", "Old kings", &format!("Old kings {other}"));
+        index_web(&mut index, "https://b.example/b", "Paris", &format!("Paris Paris is the capital of France. {filler}{filler}"));
+        index_web(&mut index, "https://c.example/c", "Old queens", &format!("Old queens {other}"));
+        let found = parse_and_search(&index, "france capital", SearchMode::Web).results;
+        assert_eq!(found[0].file_name, "Paris");
+        let best = &found[0].explanation;
+        assert!(best.exact_match_boost > found[1].explanation.exact_match_boost * 1.5);
+        assert_eq!(parse_and_search(&index, "paris", SearchMode::Web).results.len(), 1);
     }
 }
