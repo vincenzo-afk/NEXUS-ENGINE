@@ -88,6 +88,8 @@ pub(super) struct QueryTerm<'a> {
 pub(super) struct WordOrder<'a> {
     /// Each indexed word's place in the query and the postings of its forms.
     words: Vec<(u32, Vec<&'a PostingList>)>,
+    /// Where "born" occurs, if the query asks who somebody is.
+    born: Option<&'a PostingList>,
 }
 
 impl WordOrder<'_> {
@@ -114,6 +116,14 @@ impl WordOrder<'_> {
             })
         });
         kept.count() as f32 / (self.words.len() - 1).max(1) as f32
+    }
+
+    /// Whether the query asks for a person and the document is about one:
+    /// biographies say early on when somebody was born.
+    pub fn is_person_asked_for(&self, doc_id: DocId) -> bool {
+        const EARLY: u32 = 200;
+        let first = |list: &PostingList| list.positions(list.doc_ids().binary_search(&doc_id).ok()?).first().copied();
+        self.born.and_then(first).is_some_and(|position| position < EARLY)
     }
 
     /// How many words after the first `skipped` one has to read until every
@@ -218,7 +228,9 @@ impl<'a> Evaluator<'a> {
             QueryNode::Term(word) => Some(word),
             _ => None,
         });
+        let mut asks_who = false;
         for (place, word) in typed.enumerate() {
+            asks_who |= place == 0 && word == "who";
             if is_unindexable(word) || is_question_word(word) {
                 continue;
             }
@@ -226,7 +238,9 @@ impl<'a> Evaluator<'a> {
                 words.push((place as u32, lists));
             }
         }
-        (!words.is_empty()).then_some(WordOrder { words })
+        // "the who" and "who concert" are about a band.
+        let born = if asks_who && words.len() > 1 { self.postings("born").map(|(_, list)| list) } else { None };
+        (!words.is_empty()).then_some(WordOrder { words, born })
     }
 
     fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {

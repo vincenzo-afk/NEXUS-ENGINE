@@ -74,9 +74,23 @@ def shorten(text, length):
     return cut[: end + 1] if end > length // 3 else cut[: cut.rfind(" ")]
 
 
+# What Wikipedia says about an article rather than in it, before it begins.
+NOTICE = re.compile(
+    r"(?:\u2039 The template [^\u203a]{1,200}\u203a|This article contains [^.]{0,250}\."
+    r"|Without proper rendering support, you may see [^.]{0,250}\.|This page uses IPA notation [^.]{0,150}\."
+    r"|For (?:an introductory guide on|a guide to|the distinction between) [^.]{0,200}(?:IPA|delimiters)[^.]{0,100}\.)\s*"
+)
+
+
+def without_notices(text):
+    while (notice := NOTICE.match(text)) and len(text) - notice.end() >= 80:
+        text = text[notice.end():]
+    return text
+
+
 def article(page):
-    opening = " ".join((page.get("opening_text") or "").split())
-    text = " ".join((page.get("text") or "").split())
+    opening = without_notices(" ".join((page.get("opening_text") or "").split()))
+    text = without_notices(" ".join((page.get("text") or "").split()))
     if not text or "may refer to:" in text[:200] or "may also refer to" in text[:200]:
         return None
     if text.startswith(opening):

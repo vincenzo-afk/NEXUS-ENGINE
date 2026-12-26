@@ -407,6 +407,11 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
     const BOOST: f32 = 0.75;
     /// About two sentences. The sooner everything is said, the better.
     const OPENING_WORDS: f32 = 50.0;
+    /// For pages about a person, if the question is who somebody is. Only if
+    /// they are introduced that way: everyone who played in a final is on a
+    /// page that mentions it.
+    const PERSON_BOOST: f32 = 2.0;
+    const PERSON_WORDS: u32 = 35;
     if ranked.len() > LOOK_AT {
         ranked.select_nth_unstable_by(LOOK_AT, best_first);
     }
@@ -417,7 +422,10 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
         // The text of a web page starts with its title, which counts already.
         let title = crate::text::words(&result.metadata.file_name).count() as u32;
         let Some(read) = order.all_said_within(result.doc_id, title) else { continue };
-        let boost = 1.0 + BOOST * (1.0 - read as f32 / OPENING_WORDS).max(0.0);
+        let mut boost = 1.0 + BOOST * (1.0 - read as f32 / OPENING_WORDS).max(0.0);
+        if read < PERSON_WORDS && order.is_person_asked_for(result.doc_id) {
+            boost *= PERSON_BOOST;
+        }
         result.explanation.exact_match_boost *= boost;
         result.explanation.final_score *= boost;
     }
@@ -2059,5 +2067,15 @@ mod tests {
         let best = &found[0].explanation;
         assert!(best.exact_match_boost > found[1].explanation.exact_match_boost * 1.5);
         assert_eq!(parse_and_search(&index, "paris", SearchMode::Web).results.len(), 1);
+    }
+
+    #[test]
+    fn who_asks_for_a_person() {
+        let mut index = Index::new();
+        index_web(&mut index, "https://a.example/a", "Rocket truck", "Rocket truck A truck by Rocket, whose boss drove it once.");
+        index_web(&mut index, "https://b.example/b", "Ada Smith", "Ada Smith Ada Smith (born 1980) is the boss of Rocket.");
+        let first = |query: &str| parse_and_search(&index, query, SearchMode::Web).results[0].file_name.clone();
+        assert_eq!(first("who is the boss of rocket"), "Ada Smith");
+        assert_eq!(first("rocket boss who"), "Rocket truck");
     }
 }

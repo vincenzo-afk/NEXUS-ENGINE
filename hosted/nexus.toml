@@ -103,7 +103,6 @@ allowed_domains = [
     "creativecommons.org",
     "eff.org",
     "mozilla.org",
-    "archive.org",
     "nhs.uk",
     "my.clevelandclinic.org",
     "healthline.com",
