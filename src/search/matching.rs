@@ -113,7 +113,24 @@ impl WordOrder<'_> {
                 })
             })
         });
-        kept.count() as f32 / (self.words.len() - 1) as f32
+        kept.count() as f32 / (self.words.len() - 1).max(1) as f32
+    }
+
+    /// How many words after the first `skipped` one has to read until every
+    /// word of the query has been mentioned. `None` if one never is.
+    pub fn all_said_within(&self, doc_id: DocId, skipped: u32) -> Option<u32> {
+        let first = |lists: &Vec<&PostingList>| {
+            let positions = lists.iter().filter_map(|list| {
+                let positions = list.positions(list.doc_ids().binary_search(&doc_id).ok()?);
+                positions.get(positions.partition_point(|position| *position < skipped)).copied()
+            });
+            positions.min()
+        };
+        let mut last = 0;
+        for (_, lists) in &self.words {
+            last = last.max(first(lists)? - skipped);
+        }
+        Some(last)
     }
 }
 
@@ -192,7 +209,7 @@ impl<'a> Evaluator<'a> {
         found
     }
 
-    /// `None` if the query has fewer than two plain words.
+    /// `None` if the query has no plain words.
     pub fn word_order(&mut self, node: &'a QueryNode) -> Option<WordOrder<'a>> {
         let mut clauses = Vec::new();
         flatten(node, &mut clauses);
@@ -209,7 +226,7 @@ impl<'a> Evaluator<'a> {
                 words.push((place as u32, lists));
             }
         }
-        (words.len() > 1).then_some(WordOrder { words })
+        (!words.is_empty()).then_some(WordOrder { words })
     }
 
     fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {
