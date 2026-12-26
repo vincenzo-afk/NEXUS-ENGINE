@@ -229,20 +229,28 @@ impl Autocomplete {
             return None;
         }
         let word = crate::text::normalize(word);
-        let is_known = |word: &str| self.terms.binary_search_by(|(term, _)| (**term).cmp(word)).is_ok();
+        let frequency_of = |word: &str| {
+            self.terms.binary_search_by(|(term, _)| (**term).cmp(word)).map_or(0, |at| self.terms[at].1)
+        };
+        // In a large index, a word on a page or two is most likely a typo
+        // itself, unless some page is called that.
+        let too_rare = (self.titles.len() / 20_000) as u32;
+        let is_title = || self.titles.binary_search_by(|(title, _)| (**title).cmp(&word)).is_ok();
+        let own_frequency = frequency_of(&word);
+        let is_typo = own_frequency <= too_rare && !is_title();
+        // A real word can be rare too, so only much more common ones count.
+        const MUCH_MORE: u32 = 500;
+        let least = if own_frequency > 0 { own_frequency * MUCH_MORE } else { too_rare + 1 };
         // Searching for "vaccines" finds "vaccine", so it needs no correction.
-        if is_known(&word) || crate::text::other_forms(&word).iter().any(|form| is_known(form)) {
+        if !is_typo || crate::text::other_forms(&word).iter().any(|form| frequency_of(form) > too_rare) {
             return None;
         }
         // Two changes in a short word make a different word, not a typo.
         let mut matcher = crate::spellcheck::BoundedLevenshtein::new(&word, if length < 6 { 1 } else { 2 });
         let first = word.chars().next();
-        // In a large index, a word on a page or two is most likely a typo
-        // itself.
-        let too_rare = (self.titles.len() / 20_000) as u32;
         self.terms
             .iter()
-            .filter(|(_, frequency)| *frequency > too_rare)
+            .filter(|(_, frequency)| *frequency >= least)
             .filter(|(term, _)| term.chars().all(char::is_alphabetic))
             .filter_map(|(term, frequency)| {
                 // A word ten times as common is worth one more change:
