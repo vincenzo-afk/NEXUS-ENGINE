@@ -134,7 +134,14 @@ pub fn opening(content: &str) -> Option<String> {
 fn join_lines(content: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let mut joined = String::with_capacity(content.len());
     let mut sentences = Vec::new();
+    let mut in_code = false;
     for line in content.lines() {
+        // Saved pages mark headings, list entries and code.
+        if line == "```" {
+            in_code = !in_code;
+            continue;
+        }
+        let line = if in_code { line } else { line.trim_start_matches("## ").trim_start_matches("- ") };
         let mut words = 0;
         let mut start = joined.len();
         for word in line.split_whitespace() {
@@ -147,7 +154,7 @@ fn join_lines(content: &str) -> (String, Vec<std::ops::Range<usize>>) {
             joined.push_str(word);
             words += 1;
         }
-        if words >= 8 && joined.ends_with(['.', '!', '?', ':', ')', '"', '\u{201d}']) {
+        if !in_code && words >= 8 && joined.ends_with(['.', '!', '?', ':', ')', '"', '\u{201d}']) {
             sentences.push(start..joined.len());
         }
     }
@@ -183,7 +190,7 @@ fn best_anchor(
     let mut distinct = 0;
     let (mut first, mut past) = (0, 0);
     let (mut best, mut best_score) = (matches[0], 0);
-    for candidate in matches {
+    for (at, candidate) in matches.iter().enumerate() {
         while past < matches.len() && matches[past].end <= candidate.end + CONTEXT_CHARS {
             let count = &mut occurrences[matches[past].term];
             distinct += usize::from(*count == 0);
@@ -196,7 +203,10 @@ fn best_anchor(
             distinct -= usize::from(*count == 0);
             first += 1;
         }
-        let score = 2 * distinct + usize::from(containing(sentences, candidate.start).is_some());
+        // "list comprehension" says more than a list and, later, a comprehension.
+        let adjacent = matches.get(at + 1).is_some_and(|m| m.term != candidate.term && m.start <= candidate.end + 1);
+        let in_sentence = containing(sentences, candidate.start).is_some();
+        let score = 4 * distinct + 2 * usize::from(adjacent) + usize::from(in_sentence);
         if score > best_score {
             best_score = score;
             best = *candidate;
@@ -326,5 +336,12 @@ mod tests {
         let text = opening(&page).unwrap();
         assert!(text.starts_with(first) && text.ends_with('.') && text.len() <= 420, "{text}");
         assert_eq!(opening("Menu \n Home"), None);
+    }
+
+    #[test]
+    fn leaves_out_the_marks_of_saved_pages() {
+        let page = "## About rust\n- Rust is fast\n```\nlet rust = 1;\n```\nEnd";
+        let text = generate_from_content(page, &HashSet::from(["rust".to_string()])).text;
+        assert_eq!(text.replace("**", ""), "About rust Rust is fast let rust = 1; End");
     }
 }

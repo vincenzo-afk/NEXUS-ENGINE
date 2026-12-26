@@ -203,7 +203,9 @@
       </div>
       <h3>Search</h3>
       <div class="copy-row"><code id="api-search"></code><button class="text-btn" type="button" data-copy="api-search">Copy</button></div>
-      <h3>Read a page from the results</h3>
+      <h3>Search for passages to quote, as Markdown</h3>
+      <div class="copy-row"><code id="api-passages"></code><button class="text-btn" type="button" data-copy="api-passages">Copy</button></div>
+      <h3>Read a page from the results, or only the parts about something</h3>
       <div class="copy-row"><code id="api-page"></code><button class="text-btn" type="button" data-copy="api-page">Copy</button></div>
       <div id="api-news-part" hidden>
         <h3>Latest news</h3>
@@ -212,7 +214,7 @@
       <h3>MCP server</h3>
       <p>Agents that support the Model Context Protocol can connect to this address. A key is optional there and raises the limit.</p>
       <div class="copy-row"><code id="api-mcp"></code><button class="text-btn" type="button" data-copy="api-mcp">Copy</button></div>
-      <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code>, <code>site</code> or <code>topic</code> (recipes, health, shopping) to a search. Keep keys out of public code.</p>
+      <p class="api-note">Up to 120 requests a minute with a key. Add <code>limit</code>, <code>page</code>, <code>site</code>, <code>passages</code> (1 to 5) or <code>topic</code> (recipes, health, shopping) to a search. Leave <code>q</code> out to read a whole page. Keep keys out of public code.</p>
       <button id="api-close" class="btn" type="button">Close</button>
     </div>
   </div>

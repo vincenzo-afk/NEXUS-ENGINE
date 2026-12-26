@@ -200,9 +200,9 @@ nexus serve --bind 127.0.0.1:8080
 | `GET` | `/health` | Reports index and service health. |
 | `GET` | `/search` | Returns ranked results for `q`, with optional `mode`, pagination, filters, and reranking controls. `site`, `block` and `prefer` each take a comma-separated list of sites; `topic` limits the search to one subject. |
 | `POST` | `/api/keys` | Creates an API key. |
-| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 50), `page`, `site` and `topic` (`recipes`, `health` or `shopping`). |
+| `GET` | `/api/v1/search` | Search for programs and AI agents; needs a key. Takes `q`, `limit` (up to 50), `page`, `site`, `topic` (`recipes`, `health` or `shopping`), `passages` (how many excerpts of each page, up to 5) and `format` (`json` or `markdown`). |
 | `GET` | `/api/v1/news` | Recent news stories about `q`, or the headlines without it; needs a key and `[live]`. |
-| `GET` | `/api/v1/page?url=...` | Returns the stored text of a result; needs a key. |
+| `GET` | `/api/v1/page?url=...` | Returns the stored text of a result, or with `q` only the passages about it; needs a key. Takes up to 5 addresses separated by spaces, `start` and `max_chars` for long pages, and `format`. |
 | `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search`, `read_page` and, with `[live]`, `news`. A key is optional. |
 | `GET` | `/news`, `/images`, `/card` | Live news, pictures and answer cards for `q`; only with `[live]`. |
 | `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |

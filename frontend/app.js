@@ -797,8 +797,9 @@
     const call = (path) => 'curl -H "Authorization: Bearer ' + key + '" "' + location.origin + path + '"';
     $('api-key').textContent = key;
     $('api-search').textContent = call('/api/v1/search?q=solar+eclipse');
+    $('api-passages').textContent = call('/api/v1/search?q=how+do+vaccines+work&limit=5&passages=3&format=markdown');
     $('api-news').textContent = call('/api/v1/news?q=climate');
-    $('api-page').textContent = call('/api/v1/page?url=https://en.wikipedia.org/wiki/Solar_eclipse');
+    $('api-page').textContent = call('/api/v1/page?url=https://en.wikipedia.org/wiki/Solar_eclipse&q=how+often');
     $('api-mcp').textContent = location.origin + '/mcp';
   }
 
