@@ -9,13 +9,17 @@ use crate::index::compact::Blob;
 use crate::index::posting::PostingList;
 use crate::index::vocabulary::TermId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::sync::Arc;
+use std::sync::OnceLock;
 
 /// Maps term IDs to their posting lists.
 #[derive(Debug, Default)]
 pub struct InvertedIndex {
     /// Indexed by [`TermId`], which the vocabulary assigns sequentially.
-    postings: Vec<PostingList>,
+    /// Lists of the loaded index file are looked up when first needed, as
+    /// most of its millions of terms never are.
+    postings: Vec<OnceLock<Box<PostingList>>>,
+    /// The lists of that file one after the other, and where each one stops.
+    loaded: (Blob, Vec<u64>),
     /// Running total of tokens indexed across all documents, used for BM25's
     /// average-document-length normalization.
     pub total_token_count: u64,
@@ -33,9 +37,34 @@ impl InvertedIndex {
     pub fn add_postings(&mut self, term_id: TermId, doc_id: DocId, positions: &[u32]) {
         let slot = term_id as usize;
         if slot >= self.postings.len() {
-            self.postings.resize_with(slot + 1, PostingList::new);
+            self.postings.resize_with(slot + 1, OnceLock::new);
         }
-        self.postings[slot].insert(doc_id, positions);
+        self.list_mut(slot).insert(doc_id, positions);
+    }
+
+    /// The list at `slot` as it is in the loaded file.
+    fn from_file(&self, slot: usize) -> PostingList {
+        let (bytes, ends) = &self.loaded;
+        let start = if slot == 0 { 0 } else { ends.get(slot - 1).map_or(0, |&end| end as usize) };
+        let range = ends.get(slot).map(|&end| start..end as usize);
+        range.and_then(|range| PostingList::from_packed(bytes.part(range)?)).unwrap_or_default()
+    }
+
+    fn list_mut(&mut self, slot: usize) -> &mut PostingList {
+        if self.postings[slot].get().is_none() {
+            self.postings[slot] = OnceLock::from(Box::new(self.from_file(slot)));
+        }
+        self.postings[slot].get_mut().expect("initialized above")
+    }
+
+    /// Calls `f` with every list, without keeping those not in use.
+    fn for_each(&self, mut f: impl FnMut(&PostingList)) {
+        for (slot, list) in self.postings.iter().enumerate() {
+            match list.get() {
+                Some(list) => f(list),
+                None => f(&self.from_file(slot)),
+            }
+        }
     }
 
     /// Accounts for a document whose postings were added.
@@ -48,8 +77,8 @@ impl InvertedIndex {
     /// Used for incremental re-indexing (delete-then-reinsert) and file
     /// deletions.
     pub fn remove_document(&mut self, doc_id: DocId, removed_token_count: u32) {
-        for list in &mut self.postings {
-            list.remove_document(doc_id);
+        for slot in 0..self.postings.len() {
+            self.list_mut(slot).remove_document(doc_id);
         }
         self.total_token_count = self
             .total_token_count
@@ -59,7 +88,18 @@ impl InvertedIndex {
 
     /// Looks up the posting list for a term ID.
     pub fn postings_for(&self, term_id: TermId) -> Option<&PostingList> {
-        self.postings.get(term_id as usize)
+        let slot = term_id as usize;
+        Some(self.postings.get(slot)?.get_or_init(|| Box::new(self.from_file(slot))))
+    }
+
+    /// Calls `f` with the list for a term ID, without keeping it in memory if
+    /// it is not in use. For going through all of them.
+    pub fn peek<T>(&self, term_id: TermId, f: impl FnOnce(&PostingList) -> T) -> Option<T> {
+        let slot = term_id as usize;
+        Some(match self.postings.get(slot)?.get() {
+            Some(list) => f(list),
+            None => f(&self.from_file(slot)),
+        })
     }
 
     /// Average document length in tokens, used by BM25. Returns 0.0 if the
@@ -74,22 +114,21 @@ impl InvertedIndex {
 
     /// Total number of postings (term, document) pairs across the whole index.
     pub fn posting_count(&self) -> usize {
-        self.postings.iter().map(PostingList::document_frequency).sum()
+        let mut count = 0;
+        self.for_each(|list| count += list.document_frequency());
+        count
     }
 }
 
 impl Serialize for InvertedIndex {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut bytes = Vec::new();
-        let ends: Vec<u64> = self
-            .postings
-            .iter()
-            .map(|list| {
-                list.pack_into(&mut bytes);
-                bytes.len() as u64
-            })
-            .collect();
-        (Blob(bytes), ends, self.total_token_count, self.document_count).serialize(serializer)
+        let mut ends = Vec::with_capacity(self.postings.len());
+        self.for_each(|list| {
+            list.pack_into(&mut bytes);
+            ends.push(bytes.len() as u64);
+        });
+        (Blob::new(bytes), ends, self.total_token_count, self.document_count).serialize(serializer)
     }
 }
 
@@ -97,17 +136,11 @@ impl<'de> Deserialize<'de> for InvertedIndex {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (bytes, ends, total_token_count, document_count) =
             <(Blob, Vec<u64>, u64, u32)>::deserialize(deserializer)?;
-        let bytes = Arc::new(bytes.0);
-        let mut start = 0usize;
-        let postings = ends
-            .into_iter()
-            .map(|end| {
-                let range = start..end as usize;
-                start = range.end;
-                PostingList::from_packed(&bytes, range)
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| serde::de::Error::custom("invalid posting list offsets"))?;
-        Ok(InvertedIndex { postings, total_token_count, document_count })
+        let ordered = ends.windows(2).all(|pair| pair[0] <= pair[1]);
+        if !ordered || ends.last().is_some_and(|&end| end > bytes.len() as u64) {
+            return Err(serde::de::Error::custom("invalid posting list offsets"));
+        }
+        let postings = std::iter::repeat_with(OnceLock::new).take(ends.len()).collect();
+        Ok(InvertedIndex { postings, loaded: (bytes, ends), total_token_count, document_count })
     }
 }

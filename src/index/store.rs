@@ -24,7 +24,8 @@ struct StoredDocument {
 /// ID or by path.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DocumentStore {
-    documents: DocMap<StoredDocument>,
+    /// Boxed, as up to half of the slots of a map are empty.
+    documents: DocMap<Box<StoredDocument>>,
     next_id: DocId,
     /// Reverse lookup, derived from `documents` when first needed.
     #[serde(skip)]
@@ -72,7 +73,7 @@ impl DocumentStore {
         self.paths_mut().insert(metadata.path.clone(), doc_id);
         self.reserve_ids(doc_id + 1);
         self.documents
-            .insert(doc_id, StoredDocument { metadata, lowercase: OnceLock::new() });
+            .insert(doc_id, Box::new(StoredDocument { metadata, lowercase: OnceLock::new() }));
     }
 
     /// Removes a document's metadata, returning it if present.

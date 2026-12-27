@@ -1,5 +1,13 @@
 [
   {
+    "version": "0.7.0",
+    "date": "2026-12-28",
+    "changes": [
+      "Hundreds of thousands of pages from all over the web, not only from well known sites.",
+      "Searches such as 12:30 pm and Re:Zero work instead of showing an error."
+    ]
+  },
+  {
     "version": "0.6.6",
     "date": "2026-12-27",
     "changes": [

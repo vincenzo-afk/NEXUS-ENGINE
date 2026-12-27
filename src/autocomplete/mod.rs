@@ -103,10 +103,59 @@ impl SearchHistory {
 pub struct Autocomplete {
     /// Terms with their document frequency, sorted by term. All completions
     /// of a prefix are therefore one contiguous range.
-    terms: Vec<(Box<str>, u32)>,
+    terms: Terms,
     /// Page titles in lowercase with how sought after the page is, sorted by
     /// title. Whole subjects are better suggestions than single words.
     titles: Vec<(Box<str>, f32)>,
+}
+
+/// Millions of terms, sorted, each with its document frequency. In one piece,
+/// as they would take several times the memory on their own.
+#[derive(Default)]
+struct Terms {
+    text: String,
+    /// Where each term stops in `text`, which the vocabulary keeps below 4 GB,
+    /// and its frequency.
+    ends: Vec<(u32, u32)>,
+}
+
+impl Terms {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn get(&self, at: usize) -> (&str, u32) {
+        let start = if at == 0 { 0 } else { self.ends[at - 1].0 };
+        let (end, frequency) = self.ends[at];
+        (&self.text[start as usize..end as usize], frequency)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
+        (0..self.len()).map(|at| self.get(at))
+    }
+
+    /// The number of terms at the start that `is_before` holds for.
+    fn partition_point(&self, is_before: impl Fn(&str) -> bool) -> usize {
+        let (mut from, mut to) = (0, self.len());
+        while from < to {
+            let middle = from + (to - from) / 2;
+            if is_before(self.get(middle).0) { from = middle + 1 } else { to = middle }
+        }
+        from
+    }
+}
+
+impl<'a> FromIterator<(&'a str, u32)> for Terms {
+    fn from_iter<I: IntoIterator<Item = (&'a str, u32)>>(terms: I) -> Self {
+        let mut all = Terms::default();
+        for (term, frequency) in terms {
+            all.text.push_str(term);
+            all.ends.push((all.text.len() as u32, frequency));
+        }
+        all.text.shrink_to_fit();
+        all.ends.shrink_to_fit();
+        all
+    }
 }
 
 /// Longer titles are headlines, which nobody types.
@@ -145,14 +194,15 @@ impl Autocomplete {
             .sorted()
             .iter()
             .filter_map(|&id| {
-                let postings = index.inverted.postings_for(id)?;
-                let frequency = if hardly_any && postings.document_frequency() > left_out {
-                    postings.document_frequency()
-                } else {
-                    postings.doc_ids().iter().filter(|&&doc| include(doc)).count()
-                } as u32;
+                let frequency = index.inverted.peek(id, |postings| {
+                    if left_out == 0 || hardly_any && postings.document_frequency() > left_out {
+                        postings.document_frequency()
+                    } else {
+                        postings.doc_ids().iter().filter(|&&doc| include(doc)).count()
+                    }
+                })? as u32;
                 let term = index.vocabulary.term_for_id(id)?;
-                (frequency > 0).then(|| (term.into(), frequency))
+                (frequency > 0).then_some((term, frequency))
             })
             .collect();
         let mut titles: Vec<(Box<str>, f32)> = index
@@ -175,12 +225,10 @@ impl Autocomplete {
     /// widely used first, then alphabetically.
     pub fn suggest(&self, prefix: &str, limit: usize) -> Vec<String> {
         let prefix = crate::text::normalize(prefix);
-        let from = self.terms.partition_point(|(term, _)| **term < *prefix);
-        let count = self.terms[from..].partition_point(|(term, _)| term.starts_with(&prefix));
-        let mut matches: Vec<&(Box<str>, u32)> = self.terms[from..from + count].iter().collect();
-        let order = |a: &&(Box<str>, u32), b: &&(Box<str>, u32)| {
-            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        };
+        let from = self.terms.partition_point(|term| term < &*prefix);
+        let to = self.terms.partition_point(|term| term < &*prefix || term.starts_with(&prefix));
+        let mut matches: Vec<(&str, u32)> = (from..to).map(|at| self.terms.get(at)).collect();
+        let order = |a: &(&str, u32), b: &(&str, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
         if limit < matches.len() {
             matches.select_nth_unstable_by(limit, order);
             matches.truncate(limit);
@@ -191,7 +239,7 @@ impl Autocomplete {
             if suggestions.len() >= limit {
                 break;
             }
-            if !suggestions.iter().any(|title| **title == **term) {
+            if !suggestions.iter().any(|title| title == term) {
                 suggestions.push(term.to_string());
             }
         }
@@ -241,7 +289,8 @@ impl Autocomplete {
         }
         let word = crate::text::normalize(word);
         let frequency_of = |word: &str| {
-            self.terms.binary_search_by(|(term, _)| (**term).cmp(word)).map_or(0, |at| self.terms[at].1)
+            let at = self.terms.partition_point(|term| term < word);
+            if at < self.terms.len() && self.terms.get(at).0 == word { self.terms.get(at).1 } else { 0 }
         };
         // In a large index, a word on a page or two is most likely a typo
         // itself, unless some page is called that.
@@ -277,7 +326,7 @@ impl Autocomplete {
                 changes += i32::from(term.chars().next() != first);
                 // Letters in the wrong order are a typo, not another word.
                 changes -= i32::from(letters_of(term) == letters);
-                Some((10f64.powi(changes) / (*frequency).max(1) as f64, &**term))
+                Some((10f64.powi(changes) / frequency.max(1) as f64, term))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))
             .map(|(_, term)| term)
@@ -292,8 +341,8 @@ mod tests {
     fn corrects_only_unknown_plain_words() {
         let words = Autocomplete {
             terms: [("langage", 1), ("language", 90), ("languages", 2), ("programming", 5), ("rest", 1), ("rust", 7)]
-                .map(|(term, frequency)| (term.into(), frequency))
-                .into(),
+                .into_iter()
+                .collect(),
             titles: [("you tube", 1.0), ("youth", 0.5), ("youtube", 9.0)].map(|(t, w)| (t.into(), w)).into(),
         };
         assert_eq!(words.correct("Rust programing langauge").unwrap(), "Rust programming language");

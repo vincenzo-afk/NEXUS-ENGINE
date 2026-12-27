@@ -194,7 +194,8 @@ fn build_filter(key: &str, value: &str) -> Result<QueryNode> {
             CompareOp::GreaterThan,
             parse_date(value)?,
         )),
-        other => Err(NexusError::QueryParse(format!("unknown filter: {}", other))),
+        // "12:30", "Re:Zero"
+        _ => Ok(QueryNode::And(vec![word_to_node(key), word_to_node(value)])),
     }
 }
 
@@ -241,7 +242,8 @@ fn build_compare_filter(key: &str, op: char, value: &str) -> Result<QueryNode> {
             let seconds = parse_duration(value)?;
             Ok(QueryNode::FilterModified(compare_op, seconds))
         }
-        other => Err(NexusError::QueryParse(format!("unknown filter: {}", other))),
+        // "12:30", "Re:Zero"
+        _ => Ok(QueryNode::And(vec![word_to_node(key), word_to_node(value)])),
     }
 }
 
@@ -329,6 +331,17 @@ fn parse_duration(value: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_with_a_colon_are_text_unless_they_are_filters() {
+        let term = |word: &str| QueryNode::Term(word.to_string());
+        assert_eq!(parse("Re:Zero").unwrap(), QueryNode::And(vec![term("re"), term("zero")]));
+        assert_eq!(parse("12:30").unwrap(), QueryNode::And(vec![term("12"), term("30")]));
+        for query in ["12:30 pm", "a:b:c", "c:\\windows", "MediaWiki - Manual:Math", "ratio:>5"] {
+            assert!(parse(query).is_ok(), "{query}");
+        }
+        assert_eq!(parse("site:bbc.com").unwrap(), QueryNode::FilterSite("bbc.com".to_string()));
+    }
 
     #[test]
     fn how_something_works_is_about_the_thing() {
@@ -528,6 +541,6 @@ mod tests {
             QueryNode::Phrase(vec!["std".into(), "sync".into(), "arc".into()])
         );
         assert!(parse("https://example.com/docs").is_ok());
-        assert!(parse("nonsense:value").is_err());
+        assert!(parse("nonsense:value").is_ok());
     }
 }

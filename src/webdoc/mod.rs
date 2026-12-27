@@ -15,6 +15,7 @@ use crate::document::DocId;
 use log::debug;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// One outbound or inbound link edge in the link graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -121,8 +122,40 @@ impl WebPageMeta {
 /// lookup incremental re-crawls and link resolution need.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WebMetaStore {
-    meta: crate::index::compact::DocMap<WebPageMeta>,
-    url_to_id: HashMap<String, DocId>,
+    /// Boxed, as up to half of the slots of a map are empty.
+    meta: crate::index::compact::DocMap<Box<WebPageMeta>>,
+    /// By hash of the address, which takes a fraction of the memory of the
+    /// address itself; derived from `meta` when first needed. Index files
+    /// have a map of addresses in its place, which newer versions leave empty.
+    #[serde(serialize_with = "no_addresses", deserialize_with = "skip_addresses")]
+    url_to_id: OnceLock<HashMap<u64, DocId>>,
+}
+
+fn no_addresses<S: serde::Serializer>(_: &OnceLock<HashMap<u64, DocId>>, serializer: S) -> Result<S::Ok, S::Error> {
+    HashMap::<String, DocId>::new().serialize(serializer)
+}
+
+fn skip_addresses<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<OnceLock<HashMap<u64, DocId>>, D::Error> {
+    struct Skip;
+    impl<'de> serde::de::Visitor<'de> for Skip {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of addresses")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_entry::<String, DocId>()?.is_some() {}
+            Ok(())
+        }
+    }
+    deserializer.deserialize_map(Skip)?;
+    Ok(OnceLock::new())
+}
+
+fn hash_of(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl WebMetaStore {
@@ -131,22 +164,31 @@ impl WebMetaStore {
         WebMetaStore::default()
     }
 
+    fn addresses(&self) -> &HashMap<u64, DocId> {
+        self.url_to_id.get_or_init(|| self.meta.iter().map(|(&id, meta)| (hash_of(&meta.url), id)).collect())
+    }
+
+    fn addresses_mut(&mut self) -> &mut HashMap<u64, DocId> {
+        self.addresses();
+        self.url_to_id.get_mut().expect("initialized above")
+    }
+
     /// Inserts or replaces the metadata for `doc_id`.
     pub fn insert(&mut self, doc_id: DocId, meta: WebPageMeta) {
         debug!(
             "WebMetaStore::insert(doc_id={}, url='{}')",
             doc_id, meta.url
         );
-        self.url_to_id.insert(meta.url.clone(), doc_id);
-        self.meta.insert(doc_id, meta);
+        self.addresses_mut().insert(hash_of(&meta.url), doc_id);
+        self.meta.insert(doc_id, Box::new(meta));
     }
 
     /// Removes metadata for `doc_id`, if present.
     pub fn remove(&mut self, doc_id: DocId) -> Option<WebPageMeta> {
         debug!("WebMetaStore::remove(doc_id={})", doc_id);
         if let Some(meta) = self.meta.remove(&doc_id) {
-            self.url_to_id.remove(&meta.url);
-            Some(meta)
+            self.addresses_mut().remove(&hash_of(&meta.url));
+            Some(*meta)
         } else {
             None
         }
@@ -154,22 +196,22 @@ impl WebMetaStore {
 
     /// Looks up metadata by document ID.
     pub fn get(&self, doc_id: DocId) -> Option<&WebPageMeta> {
-        self.meta.get(&doc_id)
+        self.meta.get(&doc_id).map(Box::as_ref)
     }
 
     /// Mutable lookup by document ID.
     pub fn get_mut(&mut self, doc_id: DocId) -> Option<&mut WebPageMeta> {
-        self.meta.get_mut(&doc_id)
+        self.meta.get_mut(&doc_id).map(Box::as_mut)
     }
 
     /// Looks up the document ID currently indexed for canonical `url`.
     pub fn id_for_url(&self, url: &str) -> Option<DocId> {
-        self.url_to_id.get(url).copied()
+        self.addresses().get(&hash_of(url)).copied().filter(|&id| self.get(id).is_some_and(|meta| meta.url == url))
     }
 
     /// Iterates over every `(DocId, &WebPageMeta)` pair.
     pub fn iter(&self) -> impl Iterator<Item = (DocId, &WebPageMeta)> {
-        self.meta.iter().map(|(&id, meta)| (id, meta))
+        self.meta.iter().map(|(&id, meta)| (id, &**meta))
     }
 
     /// Number of web pages currently tracked.

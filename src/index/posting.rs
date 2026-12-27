@@ -6,9 +6,8 @@
 //! loaded from disk stays encoded until a query asks for that term.
 
 use crate::document::DocId;
-use crate::index::compact::{put_varint, take_varint};
-use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use crate::index::compact::{put_varint, take_varint, Blob};
+use std::sync::OnceLock;
 
 /// Decoded postings: document `i` owns `positions[ends[i - 1]..ends[i]]`.
 #[derive(Debug, Default, Clone)]
@@ -23,7 +22,7 @@ struct Flat {
 #[derive(Debug, Default, Clone)]
 pub struct PostingList {
     /// This list's slice of the loaded index file. `None` once modified.
-    packed: Option<(Arc<Vec<u8>>, Range<usize>)>,
+    packed: Option<Blob>,
     document_frequency: u32,
     flat: OnceLock<Box<Flat>>,
 }
@@ -34,12 +33,12 @@ impl PostingList {
         PostingList::default()
     }
 
-    /// Wraps the encoded list at `range` of `file` without decoding it.
-    /// `None` if the range or header is invalid.
-    pub(crate) fn from_packed(file: &Arc<Vec<u8>>, range: Range<usize>) -> Option<Self> {
-        let document_frequency = take_varint(&mut file.get(range.clone())?)?;
+    /// Wraps an encoded list without decoding it. `None` if its header is
+    /// invalid.
+    pub(crate) fn from_packed(packed: Blob) -> Option<Self> {
+        let document_frequency = take_varint(&mut &packed[..])?;
         Some(PostingList {
-            packed: Some((Arc::clone(file), range)),
+            packed: Some(packed),
             document_frequency,
             flat: OnceLock::new(),
         })
@@ -47,8 +46,8 @@ impl PostingList {
 
     /// Appends the encoded form of this list to `out`.
     pub(crate) fn pack_into(&self, out: &mut Vec<u8>) {
-        if let Some((file, range)) = &self.packed {
-            out.extend_from_slice(&file[range.clone()]);
+        if let Some(packed) = &self.packed {
+            out.extend_from_slice(packed);
             return;
         }
         let flat = self.flat();
@@ -73,7 +72,7 @@ impl PostingList {
     fn flat(&self) -> &Flat {
         self.flat.get_or_init(|| {
             Box::new(match &self.packed {
-                Some((file, range)) => unpack(&file[range.clone()])
+                Some(packed) => unpack(packed)
                     .expect("index passed its checksum but a posting list could not be decoded"),
                 None => Flat::default(),
             })
@@ -223,9 +222,9 @@ mod tests {
         list.insert(300, &[5, 200, 70_000]);
         let mut bytes = Vec::new();
         list.pack_into(&mut bytes);
-        let file = Arc::new(bytes);
+        let file = Blob::new(bytes.clone());
 
-        let mut loaded = PostingList::from_packed(&file, 0..file.len()).unwrap();
+        let mut loaded = PostingList::from_packed(file).unwrap();
         assert_eq!(loaded.document_frequency(), 2);
         assert!(loaded.flat.get().is_none(), "reading the frequency must not decode");
         assert_eq!(contents(&loaded), contents(&list));
@@ -233,7 +232,7 @@ mod tests {
         let mut repacked = Vec::new();
         loaded.pack_into(&mut repacked);
         assert_eq!(contents(&loaded).len(), 3);
-        assert_ne!(repacked, *file);
+        assert_ne!(repacked, bytes);
     }
 
     #[test]

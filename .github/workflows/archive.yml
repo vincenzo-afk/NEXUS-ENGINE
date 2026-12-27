@@ -1,0 +1,120 @@
+name: Whole archive
+
+# Reads whole files of Common Crawl's public archive and keeps the good pages of
+# known websites, as the "archive" release from which the "Web index" workflow
+# builds the index. Each file is a sample of the whole web.
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: How many files of the archive to read (1 GB each)
+        default: "400"
+      pages:
+        description: How many pages to keep at most
+        default: "400000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FILES: ${{ inputs.files }}
+  PAGES: ${{ inputs.pages }}
+
+jobs:
+  lists:
+    name: Lists
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: List the best connected domains and the files to read
+        run: |
+          python3 hosted/webpages.py domains 250000 > domains.txt
+          python3 hosted/webpages.py files "$FILES" > files.txt
+          [ "$(wc -l < domains.txt)" -eq 250000 ]
+          [ "$(wc -l < files.txt)" -eq "$FILES" ]
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: lists
+          path: "*.txt"
+          retention-days: 3
+
+  read:
+    name: Read
+    needs: lists
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # Few at once, to go easy on the archive.
+      max-parallel: 5
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the lists
+        uses: actions/download-artifact@v4
+        with:
+          name: lists
+      - name: Install tools
+        run: pip install trafilatura
+      - name: Read the files
+        run: |
+          mkdir pages
+          time python hosted/webpages.py archive domains.txt files.txt ${{ matrix.part }} 10 > pages/archive-${{ matrix.part }}.jsonl
+          ls -l pages
+          wc -l pages/*.jsonl
+          [ -s pages/archive-${{ matrix.part }}.jsonl ]
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.part }}
+          path: pages
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the parts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-?
+          path: pages
+          merge-multiple: true
+      - name: Merge
+        run: |
+          python3 hosted/webpages.py merge "$PAGES" pages/*.jsonl > archive.jsonl
+          wc archive.jsonl
+          tar -czf archive.tar.gz archive.jsonl
+          ls -l archive.tar.gz
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive
+          path: archive.tar.gz
+          retention-days: 3
+      # On another branch it is only a trial.
+      - name: Publish as a release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          [ "$(wc -l < archive.jsonl)" -ge 100000 ]
+          gh release view archive >/dev/null 2>&1 || gh release create archive --latest=false --target main \
+            --title "Pages from the whole archive" --notes "Beginnings of pages from all over the web, from Common Crawl (https://commoncrawl.org). Input of the Web index workflow."
+          gh release upload archive archive.tar.gz --clobber

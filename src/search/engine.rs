@@ -702,6 +702,9 @@ const BOILERPLATE: &[&str] = &[
 ];
 const BOILERPLATE_FACTOR: f32 = 0.3;
 
+/// For pages imported with a weight of zero.
+const UNKNOWN_PAGE_FACTOR: f32 = 0.4;
+
 /// Whether the last part of an address says it is such a page. Encyclopedia
 /// articles are about these subjects instead.
 fn is_boilerplate(url: &str) -> bool {
@@ -977,6 +980,11 @@ fn rank<'a>(
         if title_is_query && web.is_some() && name.contains(" (") {
             explanation.filename_boost *= QUALIFIED_TITLE_FACTOR;
             explanation.final_score *= QUALIFIED_TITLE_FACTOR;
+        }
+        // One of the countless pages nobody is known to ask for: fine if
+        // nothing else fits.
+        if web.is_some_and(|web| web.pagerank == 0.0) {
+            explanation.final_score *= UNKNOWN_PAGE_FACTOR;
         }
         if web.is_some() && !wants_boilerplate && is_boilerplate(path) {
             explanation.final_score *= BOILERPLATE_FACTOR;
