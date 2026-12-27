@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.6.6",
+    "date": "2026-12-27",
+    "changes": [
+      "Many more real websites in the results, and far less Wikipedia.",
+      "Make Nexus yours in Settings: colours, text size, a home page background or your own picture, shortcuts to your favourite sites, and how many results a page shows.",
+      "Turn off recent searches in Settings if Nexus should not remember them.",
+      "Articles in Tamil, and longer texts of the most read articles.",
+      "Better results for abbreviations such as tcp, and for searches with a rare word.",
+      "Answers for brackets with percentages, such as (50+30)% of 200, and for 5 miles in km. Dividing by zero is explained.",
+      "News searches correct typing mistakes, and more stories have a description.",
+      "Entering the address of Nexus again opens the home page, not the last search."
+    ]
+  },
+  {
     "version": "0.6.5",
     "date": "2026-12-27",
     "changes": [

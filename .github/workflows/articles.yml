@@ -76,7 +76,15 @@ jobs:
           [ "$(wc -l < sites.jsonl)" -ge 5000 ]
           tar -czf articles.tar.gz articles.jsonl sites.jsonl
           ls -l articles.tar.gz
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: articles
+          path: articles.tar.gz
+          retention-days: 3
+      # On another branch it is only a trial.
       - name: Publish as a release
+        if: github.ref == 'refs/heads/main'
         run: |
           gh release view articles >/dev/null 2>&1 || gh release create articles --latest=false --target main \
             --title "Articles" --notes "The most read articles of the English Wikipedia (CC BY-SA 4.0, https://en.wikipedia.org), shortened, and official websites from Wikidata (CC0). Input of the Web index workflow."

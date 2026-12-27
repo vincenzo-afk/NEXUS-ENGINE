@@ -211,7 +211,7 @@ impl Service<'_> {
                 let text = |name: &str| params.get(name).map(String::as_str).unwrap_or_default();
                 let number = |name: &str, default: usize| match params.get(name) {
                     None => Ok(default),
-                    Some(text) => text.parse().map_err(|_| Failure::new(400, format!("{name} must be a number"))),
+                    Some(text) => whole_number(name, text.trim().parse().ok()),
                 };
                 let q = text("q");
                 let reply = match path {
@@ -261,8 +261,8 @@ impl Service<'_> {
         if q.trim().is_empty() {
             return Err(Failure::new(400, "the search words are empty: say what to look for"));
         }
-        let limit = limit.clamp(1, 50);
-        let offset = page.max(1).saturating_sub(1).saturating_mul(limit);
+        let limit = limit.min(50);
+        let offset = (page - 1).saturating_mul(limit);
         self.rate_limiter.validate_query(q).map_err(|e| Failure::new(400, e))?;
         self.rate_limiter.validate_pagination(offset, limit).map_err(|e| Failure::new(400, e))?;
         // Programs only ever see web pages, on every kind of server.
@@ -289,10 +289,10 @@ impl Service<'_> {
         let card = self.live.filter(|_| everywhere).and_then(|live| live.card(q).ok().flatten());
         let card: Option<Value> = card.and_then(|card| serde_json::from_str(&card).ok());
         let found = found.map_err(|e| Failure::new(400, e.to_string()))?;
-        let mut reply = compact(&found, page.max(1));
+        let mut reply = compact(&found, page);
         let wanted = self.wanted(found.corrected_to.as_deref().unwrap_or(q));
         for result in reply["results"].as_array_mut().into_iter().flatten() {
-            self.describe(result, &wanted, passages.clamp(1, 5));
+            self.describe(result, &wanted, passages.min(5));
         }
         reply["limit"] = json!(limit);
         if let Some(mut card) = card {
@@ -344,8 +344,9 @@ impl Service<'_> {
     fn news(&self, q: &str, limit: usize, page: usize) -> Answer {
         let live = self.live.ok_or_else(|| Failure::new(404, "this server has no news"))?;
         self.rate_limiter.validate_query(q).map_err(|e| Failure::new(400, e))?;
-        let limit = limit.clamp(1, 50);
-        let found = live.news(q, None, page.max(1).saturating_sub(1).saturating_mul(limit), limit);
+        let limit = limit.min(50);
+        let words = self.suggesters.for_mode(self.index, crate::search::SearchMode::Web);
+        let found = live.news(q, None, (page - 1).saturating_mul(limit), limit, Some(words));
         let articles: Vec<Value> = found
             .articles
             .iter()
@@ -363,7 +364,11 @@ impl Service<'_> {
                 story
             })
             .collect();
-        Ok(json!({ "query": q, "total": found.total, "page": page.max(1), "limit": limit, "articles": articles }))
+        let mut reply = json!({ "query": q, "total": found.total, "page": page, "limit": limit, "articles": articles });
+        if let Some(corrected) = found.corrected_to {
+            reply["corrected_query"] = json!(corrected);
+        }
+        Ok(reply)
     }
 
     /// Reads the pages at `urls`, which are separated by spaces.
@@ -452,23 +457,34 @@ impl Service<'_> {
             "tools/call" => {
                 let arguments = &params["arguments"];
                 let text = |name: &str| arguments[name].as_str().unwrap_or_default();
-                let number = |name: &str, default| arguments[name].as_u64().map_or(default, |n| n as usize);
-                let answer = match params["name"].as_str().unwrap_or_default() {
+                let number = |name: &str, default| match &arguments[name] {
+                    Value::Null => Ok(default),
+                    given => {
+                        // Some agents write 5 as 5.0 or "5".
+                        let whole = given.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64);
+                        whole_number(name, whole.or_else(|| given.as_str()?.trim().parse().ok()))
+                    }
+                };
+                let run = |tool: &str| -> Answer { Ok(match tool {
                     "search" => {
                         let given = |name: &str| arguments[name].as_str().map(str::to_string);
                         let only = Only { site: given("site"), topic: given("topic") };
-                        self.search(text("query"), number("limit", 10), number("page", 1), number("passages", 1), only)
+                        self.search(text("query"), number("limit", 10)?, number("page", 1)?, number("passages", 1)?, only)?
                     }
-                    "news" => self.news(text("query"), number("limit", 10), number("page", 1)),
+                    "news" => self.news(text("query"), number("limit", 10)?, number("page", 1)?)?,
                     "read_page" => {
                         let listed = arguments["urls"].as_array().into_iter().flatten().filter_map(Value::as_str);
                         let urls: Vec<&str> = arguments["url"].as_str().into_iter().chain(listed).collect();
-                        let length = number("max_chars", MAX_PAGE_CHARS);
-                        self.pages(&urls.join(" "), Part { about: text("query"), start: number("start", 0), length })
+                        let length = number("max_chars", MAX_PAGE_CHARS)?;
+                        self.pages(&urls.join(" "), Part { about: text("query"), start: number("start", 0)?, length })?
                     }
-                    other => return rpc_error(id, -32602, &format!("unknown tool: {other}")),
-                };
-                let (is_error, text) = match answer.and_then(|value| in_format(value, text("format"))) {
+                    _ => unreachable!("checked below"),
+                }) };
+                let tool = params["name"].as_str().unwrap_or_default();
+                if !["search", "news", "read_page"].contains(&tool) {
+                    return rpc_error(id, -32602, &format!("unknown tool: {tool}"));
+                }
+                let (is_error, text) = match run(tool).and_then(|value| in_format(value, text("format"))) {
                     Ok(Value::String(markdown)) => (false, markdown),
                     // Without line breaks, which would cost an agent a third more.
                     Ok(value) => (false, value.to_string()),
@@ -479,6 +495,15 @@ impl Service<'_> {
             other => return rpc_error(id, -32601, &format!("unknown method: {other}")),
         };
         json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+}
+
+/// Checks a number that a request gives. Only `start` counts from zero.
+fn whole_number(name: &str, given: Option<i64>) -> Result<usize, Failure> {
+    let least = i64::from(name != "start");
+    match given {
+        Some(number) if number >= least => Ok(number as usize),
+        _ => Err(Failure::new(400, format!("{name} must be a whole number, at least {least}"))),
     }
 }
 

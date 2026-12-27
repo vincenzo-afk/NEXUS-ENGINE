@@ -1,8 +1,8 @@
 name: Web index
 
-# Crawls the listed sites and adds the "articles" release (see articles.yml):
-# together the pages the hosted site searches. On main the result is published as
-# the "web-index" release, which the next deployment picks up; on a pull
+# Crawls the listed sites and adds the "articles" and "webpages" releases (see
+# articles.yml and webpages.yml): together the pages the hosted site searches.
+# On main the result is published as the "web-index" release, which the next deployment picks up; on a pull
 # request it is only built and kept as an artifact. Every Monday it runs again
 # and redeploys the site, so that results stay current.
 on:
@@ -35,7 +35,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked --bin nexus
-      - name: Fetch recipes, health topics and Hindi articles
+      - name: Fetch recipes, health topics, Hindi and Tamil articles
         shell: bash
         run: |
           sudo apt-get install -yq lbzip2
@@ -44,13 +44,16 @@ jobs:
             curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py cookbook
           done > import/cookbook.jsonl
           python3 hosted/articles.py health > import/health.jsonl
-          python3 hosted/articles.py list hiwiki_content | while read -r url; do
-            curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py pick 10000
-          done > import/hindi.jsonl
+          for language in hi:hindi ta:tamil; do
+            python3 hosted/articles.py list "${language%%:*}wiki_content" | while read -r url; do
+              curl -fsSL --retry 5 -A "SearchIndexBot/1.0" "$url" | lbzip2 -dc | python3 hosted/articles.py pick 10000
+            done > "import/${language##*:}.jsonl"
+          done
           wc -l import/*.jsonl
           [ "$(wc -l < import/cookbook.jsonl)" -ge 1000 ]
           [ "$(wc -l < import/health.jsonl)" -ge 500 ]
           [ "$(wc -l < import/hindi.jsonl)" -ge 5000 ]
+          [ "$(wc -l < import/tamil.jsonl)" -ge 5000 ]
       - name: Crawl and import
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,7 +61,9 @@ jobs:
           sudo install -d -o "$USER" /data
           gh release download articles --pattern articles.tar.gz
           tar -xzf articles.tar.gz -C import
-          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 150000
+          gh release download webpages --pattern webpages.tar.gz
+          tar -xzf webpages.tar.gz -C import
+          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 100000
           tar -czf web-index.tar.gz -C /data index.nxi pages
           ls -l web-index.tar.gz
       - name: Keep the result
@@ -93,6 +98,7 @@ jobs:
         # Every push to main deploys the site. This one starts no workflow,
         # because GitHub ignores pushes made with a workflow's own token.
         run: |
+          git pull -q --ff-only
           date -u +%Y-%m-%dT%H:%MZ > hosted/index-date.txt
           git add hosted/index-date.txt
           git config user.name "github-actions[bot]"

@@ -10,8 +10,10 @@
     articles.py health                     health topics from MedlinePlus
     articles.py select <count> <own sites> <folder>
                                            what to import: the files above,
-                                           with cookbook.jsonl, health.jsonl and
-                                           hindi.jsonl (picked articles)
+                                           with cookbook.jsonl, health.jsonl,
+                                           webpages.jsonl,
+                                           hindi.jsonl and tamil.jsonl (picked
+                                           articles)
 
 The article texts are from Wikipedia (CC BY-SA 4.0); official websites and
 their descriptions are from Wikidata (CC0). Recipes are from the Wikibooks
@@ -22,8 +24,8 @@ import csv
 import heapq
 import html
 import io
-import itertools
 import json
+import os
 import re
 import sys
 import time
@@ -33,7 +35,10 @@ import xml.etree.ElementTree
 
 AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"}
 DUMPS = "https://dumps.wikimedia.org/other/cirrus_search_index/"
-TEXT_LENGTH = 1500
+# How much of an article is kept: more of those that are read the most.
+TEXT_LENGTH = 6000
+SHORT_TEXT_LENGTH = 1500
+LONG_TEXTS = 30000
 SITES_FOR = 60000
 PLACE = re.compile(r"\b(country|state|city|town|village|municipality|province|county|district|capital|territory) (in|of|and)\b", re.I)
 ADULT = re.compile(r"\b(porn\w*|hentai|sex cam|escort agency|erotic)\b", re.I)
@@ -240,13 +245,84 @@ def merge(count, files):
     print(f"{len(articles)} articles, {len(taken)} official websites")
 
 
+def address_key(url):
+    return re.sub(r"^https?://(www\.)?", "", url).rstrip("/").lower()
+
+
+# What sites show to visitors they take for a robot instead of the page.
+REFUSAL = re.compile(r"^(client challenge|just a moment|access denied|attention required|are you a robot|403\b|forbidden)", re.I)
+NEEDS_SCRIPTS = re.compile(r"[^.!?\n]*\b(enable|need|requires?|disabled)\b[^.!?\n]{0,40}\bjavascript\b[^.!?\n]*[.!?]?|javascript is disabled[^.!?\n]*[.!?]?", re.I)
+
+
+def web_pages(folder, weights):
+    """The pages of webpages.py by address, home pages as sought after as the
+    articles in the same place, and the others less."""
+    pages, seen = {}, set()
+    with open(f"{folder}/webpages.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            page = json.loads(line)
+            place, home = page.pop("place"), page.pop("home")
+            if REFUSAL.search(page["title"]) or REFUSAL.search(page["text"]):
+                continue
+            page["text"] = NEEDS_SCRIPTS.sub("", page["text"]).strip()
+            if len(page["title"]) + len(page["text"]) < 40:
+                continue
+            # Sites often have the same page at several addresses.
+            content = (urllib.parse.urlsplit(page["url"]).netloc, page["text"][:300])
+            if content in seen:
+                continue
+            seen.add(content)
+            page["weight"] = weights[min(place if home else 20000 + place * 2, len(weights) - 1)]
+            pages.setdefault(address_key(page["url"]), page)
+    return pages
+
+
+def directory(own_sites, weights):
+    """The sites that directory.tsv, next to `own_sites`, describes."""
+    sites = {}
+    with open(os.path.join(os.path.dirname(own_sites), "directory.tsv"), encoding="utf-8") as lines:
+        for line in lines:
+            if line.startswith("#"):
+                continue
+            domain, name, about = line.rstrip("\n").split("\t")
+            is_plain = domain.count(".") == 1 or re.search(r"^[^.]+\.(co|gov|ac)\.\w\w$", domain)
+            sites[domain] = {
+                "url": f"https://{'www.' if is_plain else ''}{domain}/",
+                "title": name,
+                "text": about,
+                "aliases": [domain, domain.split(".")[0]] if is_plain else [domain],
+                # Like the thousandth most read article: all are household names.
+                "weight": weights[min(1000, len(weights) - 1)],
+                "updated": int(time.time()),
+            }
+    return sites
+
+
 def select(count, own_sites, folder):
     """Our own list of sites, the others, and the `count` most read articles."""
     known = set()
+    # What encyclopedia articles say about the owners of the official websites,
+    # which often refuse visits by crawlers: "hotel booking" is Booking.com.
+    openings, weights = {}, []
+    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            found = json.loads(line)
+            weights.append(found["weight"])
+            name = re.sub(r" \([^)]*\)$", "", found["title"].removesuffix(" - Wikipedia"))
+            openings.setdefault(name, shorten(found["text"], 700))
+    homes = web_pages(folder, weights)
+    services = directory(own_sites, weights)
+    for key, service in services.items():
+        if page := homes.get(key):
+            page["about"] = service["text"]
+            page["weight"] = max(page["weight"], service["weight"])
+            page["aliases"] = [service["title"], *page["aliases"]]
     with open(own_sites, encoding="utf-8") as lines:
         for line in lines:
             site = json.loads(line)
             known.update(name.lower() for name in [site["title"], *site["aliases"]])
+            services.pop(address_key(site["url"]), None)
+            homes.pop(address_key(site["url"]), None)
             sys.stdout.write(line)
     with open(f"{folder}/sites.jsonl", encoding="utf-8") as lines:
         for line in lines:
@@ -261,28 +337,42 @@ def select(count, own_sites, folder):
             if PLACE.search(site["text"][:80]):
                 site["weight"] = 0
             site["text"] = site["text"].replace(".. Official website", ". Official website")
+            key = address_key(site["url"])
+            site["about"] = openings.get(title, "")
+            if service := services.pop(key, None):
+                site["text"] = f"{service['text']} Official website of {title}."
+                site["weight"] = max(site["weight"], service["weight"])
+            # The same page as its owner wrote it.
+            if home := homes.pop(key, None):
+                site["text"] = f"{site['text']}\n{home['text']}"
+                site["weight"] = max(site["weight"], home["weight"])
             print(json.dumps(site, ensure_ascii=False))
+    for page in [*(service for key, service in services.items() if key not in homes), *homes.values()]:
+        print(json.dumps(page, ensure_ascii=False))
     # As sought after as the article in the middle of those that follow.
-    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
-        middle = json.loads(next(itertools.islice(lines, count // 2, None)))["weight"]
+    middle = weights[min(count, len(weights)) // 2]
     for name in ("cookbook", "health"):
         with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
             for line in lines:
                 print(json.dumps({**json.loads(line), "weight": middle}, ensure_ascii=False))
     # Each encyclopedia counts its own readers only, so bring them in line.
-    with open(f"{folder}/hindi.jsonl", encoding="utf-8") as lines:
-        hindi = sorted((json.loads(line) for line in lines), key=lambda found: -found["weight"])
-    scale = middle / hindi[len(hindi) // 2]["weight"]
-    for found in hindi:
-        found.pop("item", None)
-        print(json.dumps({**found, "weight": found["weight"] * scale}, ensure_ascii=False))
+    for name in ("hindi", "tamil"):
+        with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
+            picked = sorted((json.loads(line) for line in lines), key=lambda found: -found["weight"])
+        scale = middle / picked[len(picked) // 2]["weight"]
+        for found in picked:
+            found.pop("item", None)
+            found["text"] = shorten(found["text"], SHORT_TEXT_LENGTH)
+            print(json.dumps({**found, "weight": found["weight"] * scale}, ensure_ascii=False))
     with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
-        for line in lines:
+        for place, line in enumerate(lines):
             found = json.loads(line)
             # Lists of what a word can mean are no answer to anything.
             if re.search(r"\b(refers? to|stand for|may be):", found["text"][:300]):
                 continue
-            print(line, end="")
+            if place >= LONG_TEXTS:
+                found["text"] = shorten(found["text"], SHORT_TEXT_LENGTH)
+            print(json.dumps(found, ensure_ascii=False))
             count -= 1
             if count == 0:
                 break

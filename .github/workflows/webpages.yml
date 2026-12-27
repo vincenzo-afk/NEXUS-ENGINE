@@ -1,0 +1,174 @@
+name: Web pages
+
+# Picks pages of well known websites from Common Crawl's public archive, visits
+# the home pages it lacks, and
+# publishes them as the "webpages" release, from which the "Web index" workflow
+# builds the index. The lists of pages are 200 GB, so this runs once a month.
+on:
+  schedule:
+    - cron: "23 2 5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webpages
+
+jobs:
+  domains:
+    name: Domains
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: List the best connected domains
+        run: |
+          python3 hosted/webpages.py domains 250000 > domains.txt
+          [ "$(wc -l < domains.txt)" -eq 250000 ]
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: domains
+          path: domains.txt
+          retention-days: 3
+
+  choose:
+    name: Choose
+    needs: domains
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      max-parallel: 10
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the domains
+        uses: actions/download-artifact@v4
+        with:
+          name: domains
+      - name: Install tools
+        run: pip install duckdb
+      - name: Choose pages
+        shell: bash
+        run: |
+          mkdir lists
+          python hosted/webpages.py parts ${{ matrix.part }} 20 | while read -r url; do
+            curl -fsSL --retry 8 --retry-all-errors --retry-delay 20 -A "SearchIndexBot/1.0" -o "lists/$(basename "$url")" "$url"
+          done
+          python hosted/webpages.py choose domains.txt lists/*.parquet > chosen-${{ matrix.part }}.jsonl
+          wc -l chosen-*.jsonl
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: chosen-${{ matrix.part }}
+          path: chosen-*.jsonl
+          retention-days: 3
+
+  read:
+    name: Read
+    needs: choose
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the choice
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chosen-*
+          merge-multiple: true
+      - name: Install tools
+        run: pip install trafilatura
+      - name: Read them
+        # The archive asks for less than 10 requests per second in total.
+        run: |
+          mkdir pages
+          cat chosen-*.jsonl | awk 'NR % 4 == ${{ matrix.part }}' | python hosted/webpages.py fetch 2 > pages/${{ matrix.part }}.jsonl
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-${{ matrix.part }}
+          path: pages
+          retention-days: 3
+
+  visit:
+    name: Visit
+    needs: choose
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the domains
+        uses: actions/download-artifact@v4
+        with:
+          name: domains
+      - name: Fetch the choice
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chosen-*
+          merge-multiple: true
+      - name: Install tools
+        run: pip install trafilatura
+      - name: Visit the sites themselves
+        run: |
+          mkdir pages
+          cat chosen-*.jsonl > chosen.jsonl
+          timeout 80m python hosted/webpages.py visit domains.txt chosen.jsonl ${{ matrix.part }} 6 > pages/visited-${{ matrix.part }}.jsonl
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-visited-${{ matrix.part }}
+          path: pages
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: [read, visit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the parts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pages-*
+          path: pages
+          merge-multiple: true
+      - name: Merge
+        run: |
+          cat pages/*.jsonl > webpages.jsonl
+          wc webpages.jsonl
+          [ "$(wc -l < webpages.jsonl)" -ge 25000 ]
+          tar -czf webpages.tar.gz webpages.jsonl
+          ls -l webpages.tar.gz
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: webpages
+          path: webpages.tar.gz
+          retention-days: 3
+      # On another branch it is only a trial.
+      - name: Publish as a release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release view webpages >/dev/null 2>&1 || gh release create webpages --latest=false --target main \
+            --title "Web pages" --notes "Beginnings of pages of well known websites, from Common Crawl (https://commoncrawl.org). Input of the Web index workflow."
+          gh release upload webpages webpages.tar.gz --clobber

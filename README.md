@@ -133,7 +133,7 @@ The crawler’s defaults include `robots.txt` handling, a per-domain request del
 nexus import pages.jsonl
 ```
 
-Each line is a JSON object with `url`, `title` and `text`, and optionally `aliases` (other names), `weight` (popularity) and `updated` (UNIX seconds). Run it after `crawl` and `pagerank`.
+Each line is a JSON object with `url`, `title` and `text`, and optionally `aliases` (other names), `about` (more to find it by, which is not shown), `weight` (popularity) and `updated` (UNIX seconds). Run it after `crawl` and `pagerank`.
 
 ### Search across both sources
 

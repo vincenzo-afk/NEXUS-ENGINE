@@ -21,6 +21,9 @@ struct Page {
     /// Other names people search for this by.
     #[serde(default)]
     aliases: Vec<String>,
+    /// More that it should be found for, but that it does not say itself.
+    #[serde(default)]
+    about: String,
     /// How sought after the page is compared to the others in the file.
     #[serde(default)]
     weight: f32,
@@ -58,7 +61,7 @@ pub fn import(index: &mut Index, content_cache: &ContentCache, lines: impl BufRe
                 };
                 // Other names are searchable but not part of what is shown.
                 let text = format!("{} \n {}", page.title, page.text);
-                let searchable = format!("{text} \n {}", page.aliases.join(" \n "));
+                let searchable = format!("{text} \n {} \n {}", page.aliases.join(" \n "), page.about);
                 let metadata = DocumentMetadata {
                     path: url.as_str().into(),
                     file_name: page.title.clone(),
