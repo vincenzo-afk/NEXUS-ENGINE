@@ -92,6 +92,16 @@ impl InvertedIndex {
         Some(self.postings.get(slot)?.get_or_init(|| Box::new(self.from_file(slot))))
     }
 
+    /// Calls `f` with the list for a term ID, without keeping it in memory if
+    /// it is not in use. For going through all of them.
+    pub fn peek<T>(&self, term_id: TermId, f: impl FnOnce(&PostingList) -> T) -> Option<T> {
+        let slot = term_id as usize;
+        Some(match self.postings.get(slot)?.get() {
+            Some(list) => f(list),
+            None => f(&self.from_file(slot)),
+        })
+    }
+
     /// Average document length in tokens, used by BM25. Returns 0.0 if the
     /// index is empty.
     pub fn average_document_length(&self) -> f32 {
