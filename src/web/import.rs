@@ -24,7 +24,8 @@ struct Page {
     /// More that it should be found for, but that it does not say itself.
     #[serde(default)]
     about: String,
-    /// How sought after the page is compared to the others in the file.
+    /// How sought after the page is compared to the others in the file. Zero
+    /// if that is not known: it then comes after them.
     #[serde(default)]
     weight: f32,
     /// When the text was written (UNIX seconds).
@@ -112,9 +113,10 @@ pub fn import(index: &mut Index, content_cache: &ContentCache, lines: impl BufRe
 
     // PageRank is a share of all pages: the average page of N has 1/N. Of the
     // new pages the median one gets that, because a few that millions want
-    // would make an average that nearly all of them are far below.
+    // would make an average that nearly all of them are far below. Those with
+    // a weight of zero keep it, unless none has another.
     let total = index.web.len().max(1) as f32;
-    let mut weights: Vec<f32> = added.iter().filter_map(|id| index.web.get(*id)).map(|page| page.pagerank).collect();
+    let mut weights: Vec<f32> = added.iter().filter_map(|id| index.web.get(*id)).map(|page| page.pagerank).filter(|&weight| weight > 0.0).collect();
     let middle = weights.len() / 2;
     let median = if weights.is_empty() { 0.0 } else { *weights.select_nth_unstable_by(middle, f32::total_cmp).1 };
     let new_ones: std::collections::HashSet<_> = added.iter().copied().collect();
@@ -165,6 +167,26 @@ mod tests {
         let rank = |url: &str| index.web.get(index.web.id_for_url(url).unwrap()).unwrap().pagerank;
         assert!((rank("https://a.org/3") - 1.0 / 23.0).abs() < 0.001);
         assert!((rank("https://en.wikipedia.org/wiki/YouTube") - 50.0 / 23.0).abs() < 0.001);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pages_without_weight_come_last_and_leave_the_others_theirs() {
+        let dir = std::env::temp_dir().join(format!("nexus-import-weight-test-{}", std::process::id()));
+        let mut index = Index::new();
+        let page = |url: &str, weight: f32| {
+            format!("{{\"url\":\"{url}\",\"title\":\"Tea\",\"text\":\"All about tea.\",\"weight\":{weight}}}\n")
+        };
+        let unknown: String = (0..9).map(|i| page(&format!("https://b.org/{i}"), 0.0)).collect();
+        let lines = unknown + &page("https://c.org/tea", 7.0);
+        assert_eq!(import(&mut index, &ContentCache::new(dir.clone()), lines.as_bytes()).unwrap(), 10);
+        let rank = |url: &str| index.web.get(index.web.id_for_url(url).unwrap()).unwrap().pagerank;
+        assert_eq!(rank("https://b.org/3"), 0.0);
+        assert!((rank("https://c.org/tea") - 0.1).abs() < 0.001);
+        let query = crate::query::parse("tea").unwrap();
+        let config = crate::config::RankingConfig::default();
+        let found = crate::search::search(&index, &query, &config, 0, 10, None, crate::search::SearchMode::Web, None);
+        assert_eq!(found.results[0].path.to_string_lossy(), "https://c.org/tea");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

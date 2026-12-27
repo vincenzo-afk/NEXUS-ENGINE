@@ -256,7 +256,8 @@ NEEDS_SCRIPTS = re.compile(r"[^.!?\n]*\b(enable|need|requires?|disabled)\b[^.!?\
 
 def web_pages(folder, weights):
     """The pages of webpages.py by address, home pages as sought after as the
-    articles in the same place, and the others less."""
+    articles in the same place, the chosen others less, and those that happen
+    to be in the archive not at all."""
     pages, seen = {}, set()
     # Those of the whole archive last: of the same page, the first one counts.
     names = [name for name in ("webpages", "archive") if os.path.exists(f"{folder}/{name}.jsonl")]
@@ -276,6 +277,8 @@ def web_pages(folder, weights):
                 continue
             seen.add(content)
             page["weight"] = weights[min(place if home else 20000 + place * 2, len(weights) - 1)]
+            if name == "archive" and not home:
+                page["weight"] = 0
             pages.setdefault(address_key(page["url"]), page)
     return pages
 
@@ -338,7 +341,7 @@ def select(count, own_sites, folder):
                 continue
             # "India" asks about the country more than for its government.
             if PLACE.search(site["text"][:80]):
-                site["weight"] = 0
+                site["weight"] = weights[-1]
             site["text"] = site["text"].replace(".. Official website", ". Official website")
             key = address_key(site["url"])
             site["about"] = openings.get(title, "")
