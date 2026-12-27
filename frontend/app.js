@@ -144,18 +144,27 @@
     };
   }
 
-  function writeAddress() {
+  // Browsers list every address and title they saw in their history, so the
+  // search is kept in the tab's own state and never becomes part of either.
+  // Back, forward and reloading still work.
+  function currentSearch() {
+    return (history.state && history.state.search) || '';
+  }
+
+  function rememberSearch() {
     const params = new URLSearchParams(state.query ? { q: state.query } : {});
     if (state.mode !== 'web') params.set('m', state.mode);
     if (state.mode === 'news' && state.newsTopic) params.set('t', state.newsTopic);
     if (state.page > 1) params.set('p', state.page);
     for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
-    const target = '#' + params;
-    if (target !== location.hash) history.pushState(null, '', location.pathname + target);
+    const search = params.toString();
+    if (search !== currentSearch()) history.pushState({ search }, '', '/');
   }
 
-  function readAddress() {
-    const params = new URLSearchParams(location.hash.slice(1));
+  function restoreSearch() {
+    // Links and bookmarks from before 0.6.5 are "/#q=...".
+    if (location.hash.length > 1) history.replaceState({ search: location.hash.slice(1) }, '', '/');
+    const params = new URLSearchParams(currentSearch());
     const query = params.get('q') || '';
     input.value = query;
     $('filter-site').value = params.get('site') || '';
@@ -174,9 +183,8 @@
     closeSuggestions();
     Object.assign(state, { query: '', results: [], total: 0, page: 1, selected: -1 });
     results.replaceChildren();
-    document.title = 'Nexus';
     document.body.classList.remove('has-results');
-    if (location.hash) history.pushState(null, '', location.pathname);
+    if (currentSearch()) history.pushState(null, '', '/');
   }
 
   /* ---------- What to search ---------- */
@@ -251,6 +259,16 @@
     fetchAndShow(url, record, render);
   }
 
+  function searchFor(query, mode) {
+    input.value = query;
+    $('filter-site').value = $('filter-filetype').value = $('filter-date').value = '';
+    showGroups();
+    showMode(mode);
+    showClearButton();
+    search();
+    scrollTo(0, 0);
+  }
+
   function searchLive(record) {
     const params = new URLSearchParams(state.query ? { q: state.query } : {});
     if (state.mode === 'news' && state.newsTopic) params.set('topic', state.newsTopic);
@@ -265,14 +283,13 @@
     const request = new AbortController();
     state.request = request;
 
-    document.title = (state.query || "Today's news") + ' - Nexus';
     document.body.classList.add('has-results');
     $('empty-section').hidden = true;
     $('error-section').hidden = true;
     $('results-section').hidden = false;
     results.setAttribute('aria-busy', 'true');
     if (!state.results.length) showSkeleton();
-    writeAddress();
+    rememberSearch();
 
     fetch(url, { signal: request.signal, headers: { Accept: 'application/json' } })
       .then((res) => res.json().catch(() => ({})).then((data) => {
@@ -347,9 +364,10 @@
     const related = data.related || [];
     $('related').hidden = !related.length;
     $('related-list').replaceChildren(...related.map((query) => {
-      const link = make('a', '', query);
-      link.href = '/#' + new URLSearchParams({ q: query, ...(state.mode === 'web' ? {} : { m: state.mode }) });
-      return link;
+      const button = make('button', '', query);
+      button.type = 'button';
+      button.addEventListener('click', () => searchFor(query, state.mode));
+      return button;
     }));
     $('ai-answer').hidden = !(state.health && state.health.ai_configured && state.results.length && state.page === 1);
     $('ai-text').replaceChildren();
@@ -424,8 +442,9 @@
         if (signal.aborted || !stories.length) return;
         const box = make('section', 'top-stories');
         box.setAttribute('aria-label', 'News');
-        const more = make('a', '', 'More news');
-        more.href = '/#' + new URLSearchParams({ q: state.query, m: 'news' });
+        const more = make('button', '', 'More news');
+        more.type = 'button';
+        more.addEventListener('click', () => searchFor(state.query, 'news'));
         const list = make('div', 'top-stories-list');
         list.append(...stories.map((story) => {
           const link = outsideLink('top-story', story.url);
@@ -1316,20 +1335,21 @@
   $('export-json-btn').addEventListener('click', () => {
     download('json', JSON.stringify({ query: state.query, results: state.results }, null, 2), 'application/json');
   });
-  window.addEventListener('popstate', readAddress);
+  window.addEventListener('popstate', restoreSearch);
 
   /* ---------- Start ---------- */
   // Browser address-bar searches and text shared to the installed app arrive
   // as "/?q=...".
   const shared = new URLSearchParams(location.search);
   const sharedQuery = shared.get('q') || shared.get('title') || shared.get('url');
-  if (sharedQuery) history.replaceState(null, '', '/#' + new URLSearchParams({ q: sharedQuery }));
+  if (sharedQuery) history.replaceState({ search: new URLSearchParams({ q: sharedQuery }).toString() }, '', '/');
 
   // A search that finds nothing needs to know why, so ask first.
-  if (location.hash.length > 1) loadHealth().then(readAddress);
-  else { readAddress(); loadHealth(); }
+  const isSearch = Boolean(currentSearch()) || location.hash.length > 1;
+  if (isSearch) loadHealth().then(restoreSearch);
+  else { restoreSearch(); loadHealth(); }
   // On a phone, focusing would open the keyboard over the page.
-  if (!isTouch() && !location.hash) input.focus();
+  if (!isTouch() && !isSearch) input.focus();
 
   // Look for a new version now, whenever the page is returned to, and now
   // and then while it stays open.
