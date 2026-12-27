@@ -1613,7 +1613,7 @@ fn run_search(
             };
 
             let reliability = web_meta.map(|m| {
-                crate::ranking::reliability::compute(m, index.web.in_degree(r.doc_id), index.web.len(), ranking)
+                crate::ranking::reliability::compute(m, m.in_degree(), index.web.len(), ranking)
             });
 
             ApiResult {

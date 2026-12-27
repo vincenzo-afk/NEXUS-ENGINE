@@ -122,15 +122,13 @@ impl WebPageMeta {
 /// lookup incremental re-crawls and link resolution need.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WebMetaStore {
-    meta: crate::index::compact::DocMap<WebPageMeta>,
+    /// Boxed, as up to half of the slots of a map are empty.
+    meta: crate::index::compact::DocMap<Box<WebPageMeta>>,
     /// By hash of the address, which takes a fraction of the memory of the
     /// address itself; derived from `meta` when first needed. Index files
     /// have a map of addresses in its place, which newer versions leave empty.
     #[serde(serialize_with = "no_addresses", deserialize_with = "skip_addresses")]
     url_to_id: OnceLock<HashMap<u64, DocId>>,
-    /// See [`WebMetaStore::forget_links`].
-    #[serde(skip)]
-    in_degrees: Option<crate::index::compact::DocMap<u32>>,
 }
 
 fn no_addresses<S: serde::Serializer>(_: &OnceLock<HashMap<u64, DocId>>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -166,29 +164,6 @@ impl WebMetaStore {
         WebMetaStore::default()
     }
 
-    /// Keeps only how many pages link to each one. Searches need no more, and
-    /// the links take a good part of the memory. Not for an index that is
-    /// saved again.
-    pub fn forget_links(&mut self) {
-        let mut in_degrees = crate::index::compact::DocMap::default();
-        for (&id, meta) in self.meta.iter_mut() {
-            if !meta.incoming.is_empty() {
-                in_degrees.insert(id, meta.incoming.len() as u32);
-            }
-            meta.incoming = Vec::new();
-            meta.outgoing = Vec::new();
-        }
-        self.in_degrees = Some(in_degrees);
-    }
-
-    /// Number of distinct pages linking to this one.
-    pub fn in_degree(&self, doc_id: DocId) -> usize {
-        match &self.in_degrees {
-            Some(in_degrees) => in_degrees.get(&doc_id).map_or(0, |&count| count as usize),
-            None => self.get(doc_id).map_or(0, WebPageMeta::in_degree),
-        }
-    }
-
     fn addresses(&self) -> &HashMap<u64, DocId> {
         self.url_to_id.get_or_init(|| self.meta.iter().map(|(&id, meta)| (hash_of(&meta.url), id)).collect())
     }
@@ -205,7 +180,7 @@ impl WebMetaStore {
             doc_id, meta.url
         );
         self.addresses_mut().insert(hash_of(&meta.url), doc_id);
-        self.meta.insert(doc_id, meta);
+        self.meta.insert(doc_id, Box::new(meta));
     }
 
     /// Removes metadata for `doc_id`, if present.
@@ -213,7 +188,7 @@ impl WebMetaStore {
         debug!("WebMetaStore::remove(doc_id={})", doc_id);
         if let Some(meta) = self.meta.remove(&doc_id) {
             self.addresses_mut().remove(&hash_of(&meta.url));
-            Some(meta)
+            Some(*meta)
         } else {
             None
         }
@@ -221,12 +196,12 @@ impl WebMetaStore {
 
     /// Looks up metadata by document ID.
     pub fn get(&self, doc_id: DocId) -> Option<&WebPageMeta> {
-        self.meta.get(&doc_id)
+        self.meta.get(&doc_id).map(Box::as_ref)
     }
 
     /// Mutable lookup by document ID.
     pub fn get_mut(&mut self, doc_id: DocId) -> Option<&mut WebPageMeta> {
-        self.meta.get_mut(&doc_id)
+        self.meta.get_mut(&doc_id).map(Box::as_mut)
     }
 
     /// Looks up the document ID currently indexed for canonical `url`.
@@ -236,7 +211,7 @@ impl WebMetaStore {
 
     /// Iterates over every `(DocId, &WebPageMeta)` pair.
     pub fn iter(&self) -> impl Iterator<Item = (DocId, &WebPageMeta)> {
-        self.meta.iter().map(|(&id, meta)| (id, meta))
+        self.meta.iter().map(|(&id, meta)| (id, &**meta))
     }
 
     /// Number of web pages currently tracked.
@@ -357,9 +332,6 @@ mod tests {
         assert_eq!(b.incoming.len(), 1);
         assert_eq!(b.incoming[0].doc_id, 0);
         assert_eq!(b.incoming[0].anchor_text, "b page");
-        store.forget_links();
-        assert_eq!((store.in_degree(0), store.in_degree(1)), (0, 1));
-        assert!(store.get(1).unwrap().incoming.is_empty());
     }
 
     #[test]

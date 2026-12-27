@@ -162,9 +162,7 @@ fn load_from(path: &Path, from_disk: bool) -> Result<Index> {
         // place, and whoever hosts it is told not to either.
         let map = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|e| NexusError::io(path, e))?;
         let payload = Blob::from_file(map).part(HEADER_LEN as usize..file_len as usize);
-        let mut index: Index = payload.unwrap_or_default().decode().map_err(NexusError::Deserialize)?;
-        index.web.forget_links();
-        return Ok(index);
+        return payload.unwrap_or_default().decode().map_err(NexusError::Deserialize);
     }
     let mut payload = vec![0u8; payload_len as usize];
     file.read_exact(&mut payload).map_err(|_| {
