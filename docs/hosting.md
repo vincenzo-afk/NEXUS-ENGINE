@@ -14,6 +14,7 @@ get a preview address.
 | `.github/workflows/articles.yml` | Once a month, picks the most read articles from Wikimedia's dumps and publishes them as the `articles` release |
 | `hosted/articles.py` | Reads those dumps, finds the official website of each subject in Wikidata, and fetches recipes and health topics |
 | `.github/workflows/webpages.yml` | Once a month, collects pages of well-connected websites and publishes them as the `webpages` release |
+| `.github/workflows/archive.yml` | On demand, reads whole files of Common Crawl's archive, a sample of the entire web, and publishes their good pages as the `archive` release |
 | `hosted/webpages.py` | Picks those websites and pages from Common Crawl's open lists, and visits the home pages it lacks where `robots.txt` allows |
 | `hosted/directory.tsv` | Well-known services, described in our own words, as many let no crawler in |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
@@ -96,6 +97,7 @@ refuse crawlers are left out. To try it locally:
 mkdir /tmp/data /tmp/import
 gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/import
 gh release download webpages --pattern webpages.tar.gz -O - | tar -xz -C /tmp/import
+gh release download archive --pattern archive.tar.gz -O - | tar -xz -C /tmp/import
 python3 hosted/articles.py health > /tmp/import/health.jsonl
 url=$(python3 hosted/articles.py list enwikibooks_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py cookbook > /tmp/import/cookbook.jsonl
