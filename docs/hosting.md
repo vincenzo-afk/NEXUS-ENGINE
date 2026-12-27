@@ -97,6 +97,7 @@ url=$(python3 hosted/articles.py list enwikibooks_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py cookbook > /tmp/import/cookbook.jsonl
 url=$(python3 hosted/articles.py list hiwiki_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py pick 10000 > /tmp/import/hindi.jsonl
+# The same with tawiki_content for /tmp/import/tamil.jsonl.
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
 cp hosted/*.txt hosted/sites.jsonl hosted/articles.py /tmp
 NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000

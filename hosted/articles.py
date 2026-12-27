@@ -10,8 +10,9 @@
     articles.py health                     health topics from MedlinePlus
     articles.py select <count> <own sites> <folder>
                                            what to import: the files above,
-                                           with cookbook.jsonl, health.jsonl and
-                                           hindi.jsonl (picked articles)
+                                           with cookbook.jsonl, health.jsonl,
+                                           hindi.jsonl and tamil.jsonl (picked
+                                           articles)
 
 The article texts are from Wikipedia (CC BY-SA 4.0); official websites and
 their descriptions are from Wikidata (CC0). Recipes are from the Wikibooks
@@ -33,7 +34,10 @@ import xml.etree.ElementTree
 
 AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"}
 DUMPS = "https://dumps.wikimedia.org/other/cirrus_search_index/"
-TEXT_LENGTH = 1500
+# How much of an article is kept: more of those that are read the most.
+TEXT_LENGTH = 6000
+SHORT_TEXT_LENGTH = 1500
+LONG_TEXTS = 30000
 SITES_FOR = 60000
 PLACE = re.compile(r"\b(country|state|city|town|village|municipality|province|county|district|capital|territory) (in|of|and)\b", re.I)
 ADULT = re.compile(r"\b(porn\w*|hentai|sex cam|escort agency|erotic)\b", re.I)
@@ -270,19 +274,23 @@ def select(count, own_sites, folder):
             for line in lines:
                 print(json.dumps({**json.loads(line), "weight": middle}, ensure_ascii=False))
     # Each encyclopedia counts its own readers only, so bring them in line.
-    with open(f"{folder}/hindi.jsonl", encoding="utf-8") as lines:
-        hindi = sorted((json.loads(line) for line in lines), key=lambda found: -found["weight"])
-    scale = middle / hindi[len(hindi) // 2]["weight"]
-    for found in hindi:
-        found.pop("item", None)
-        print(json.dumps({**found, "weight": found["weight"] * scale}, ensure_ascii=False))
+    for name in ("hindi", "tamil"):
+        with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
+            picked = sorted((json.loads(line) for line in lines), key=lambda found: -found["weight"])
+        scale = middle / picked[len(picked) // 2]["weight"]
+        for found in picked:
+            found.pop("item", None)
+            found["text"] = shorten(found["text"], SHORT_TEXT_LENGTH)
+            print(json.dumps({**found, "weight": found["weight"] * scale}, ensure_ascii=False))
     with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
-        for line in lines:
+        for place, line in enumerate(lines):
             found = json.loads(line)
             # Lists of what a word can mean are no answer to anything.
             if re.search(r"\b(refers? to|stand for|may be):", found["text"][:300]):
                 continue
-            print(line, end="")
+            if place >= LONG_TEXTS:
+                found["text"] = shorten(found["text"], SHORT_TEXT_LENGTH)
+            print(json.dumps(found, ensure_ascii=False))
             count -= 1
             if count == 0:
                 break
