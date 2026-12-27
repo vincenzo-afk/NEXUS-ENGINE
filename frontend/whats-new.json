@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.6.4",
+    "date": "2026-12-27",
+    "changes": [
+      "Questions such as \"who is the CEO of Tesla\" find the person first.",
+      "More documentation on JavaScript, CSS and Python.",
+      "About 1,200 encyclopedia articles, Mount Everest among them, are no longer hidden behind notices on scripts and templates."
+    ]
+  },
+  {
     "version": "0.6.3",
     "date": "2026-12-27",
     "changes": [
