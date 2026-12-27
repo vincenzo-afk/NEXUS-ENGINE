@@ -28,6 +28,7 @@ Common Crawl only has pages whose sites allow it to visit them. Pages that ask
 not to be indexed or kept are left out here as well.
 """
 import concurrent.futures
+import datetime
 import gzip
 import html
 import http.client
@@ -44,7 +45,6 @@ import zlib
 
 AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"}
 DATA = "https://data.commoncrawl.org/"
-INDEX = "https://index.commoncrawl.org/"
 TEXT_LENGTH = 2500
 # Domains up to this place, and how many pages of each.
 PAGES = [(1000, 12), (10000, 3), (40000, 1)]
@@ -106,9 +106,42 @@ def wanted_domains(file, limits):
     return wanted
 
 
+def exists(url):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=AGENT, method="HEAD"), timeout=60):
+            return True
+    except urllib.error.HTTPError:
+        return False
+    finally:
+        time.sleep(1)
+
+
+# The index server lists what there is, but often turns away the shared
+# addresses of build machines. The names follow from the date as well.
+def newest_crawl():
+    for weeks in range(26):
+        year, week, _ = (datetime.date.today() - datetime.timedelta(weeks=weeks)).isocalendar()
+        if exists(f"{DATA}crawl-data/CC-MAIN-{year}-{week:02}/warc.paths.gz"):
+            return f"CC-MAIN-{year}-{week:02}"
+    raise TurnedAway("no crawl found")
+
+
+def newest_ranks():
+    names = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+    today = datetime.date.today()
+    for back in range(12):
+        months = [divmod(today.year * 12 + today.month - 1 - back - i, 12) for i in (2, 1, 0)]
+        first, last = months[0][0], months[2][0]
+        years = str(first) if first == last else f"{first}-{last % 100:02}"
+        name = f"cc-main-{years}-" + "-".join(names[month] for _, month in months)
+        url = f"{DATA}projects/hyperlinkgraph/{name}/domain/{name}-domain-ranks.txt.gz"
+        if exists(url):
+            return url
+    raise TurnedAway("no list of domains found")
+
+
 def domains(count):
-    newest = json.loads(fetch(INDEX + "graphinfo.json"))[0]["id"]
-    url = f"{DATA}projects/hyperlinkgraph/{newest}/domain/{newest}-domain-ranks.txt.gz"
+    url = newest_ranks()
     # Best first, so the beginning of the 100 million lines is enough.
     with gzip.open(urllib.request.urlopen(urllib.request.Request(url, headers=AGENT), timeout=60)) as lines:
         for line in lines:
@@ -128,7 +161,7 @@ def domains(count):
 
 
 def parts(share, of):
-    crawl = json.loads(fetch(INDEX + "collinfo.json"))[0]["id"]
+    crawl = newest_crawl()
     paths = gzip.decompress(fetch(f"{DATA}crawl-data/{crawl}/cc-index-table.paths.gz")).decode().split()
     paths = sorted(path for path in paths if "/subset=warc/" in path)
     print(*(DATA + path for path in paths[len(paths) * share // of : len(paths) * (share + 1) // of]), sep="\n")
@@ -308,7 +341,7 @@ def read_records(path, wanted):
 
 
 def files(count):
-    crawl = json.loads(fetch(INDEX + "collinfo.json"))[0]["id"]
+    crawl = newest_crawl()
     paths = gzip.decompress(fetch(f"{DATA}crawl-data/{crawl}/warc.paths.gz")).decode().split()
     # Each file is a sample of the whole crawl, so any will do.
     for i in range(count):
