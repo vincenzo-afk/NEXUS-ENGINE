@@ -339,11 +339,15 @@ fn search_with_personalization(
         favour_other_names(&mut ranked, &title_words(query, &evaluator));
     }
     // With a page that has every word, those without the most telling one are
-    // about something else: "asyncio gather" is not about gatherers.
+    // about something else: "asyncio gather" is not about gatherers. Those
+    // about one of the words stay: "Telephone" for "who invented telephone".
     let telling = evaluator.optional.iter().min_by_key(|word| word.slot.map_or(0, |slot| evaluator.terms[slot as usize].document_frequency));
     if let Some(telling) = telling.filter(|_| ranked.iter().any(|result| result.missing.is_empty())) {
         let telling = telling.text.to_string();
-        ranked.retain(|result| !result.missing.contains(&telling));
+        let words = title_words(query, &evaluator);
+        ranked.retain(|result| {
+            !result.missing.contains(&telling) || title_is_within_query(&result.metadata.file_name.to_lowercase(), &words)
+        });
     }
     if let Some(order) = evaluator.word_order(query) {
         favour_word_order(&mut ranked, &order);
@@ -1317,7 +1321,7 @@ mod tests {
         let mut index = Index::new();
         let tcp = index_web(&mut index, "https://a.example/tcp", "Transmission Control Protocol", "TCP sends data reliably and in order.");
         for i in 0..12 {
-            index_web(&mut index, &format!("https://b.example/{i}"), "Network notes", "Ports of tcp and udp vs others, tcp udp.");
+            index_web(&mut index, &format!("https://b.example/{i}"), "Home routers", "The settings of a router list which ports are open for tcp and udp, next to the name of the network, its password and the hours in which children may use it.");
         }
         let found = parse_and_search(&index, "tcp vs udp", SearchMode::Web);
         assert_eq!(found.results[0].doc_id, tcp);
