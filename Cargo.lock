@@ -2246,6 +2246,7 @@ dependencies = [
  "log",
  "mail-parser",
  "memchr",
+ "memmap2",
  "notify",
  "pdf-extract",
  "pulldown-cmark",

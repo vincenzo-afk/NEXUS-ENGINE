@@ -80,10 +80,10 @@ impl From<LexicalVector> for StoredVector {
             let restored = normalize_l2(LexicalVector(counts.clone()));
             let same = |(a, b): (&f32, &f32)| (a - b).abs() <= 1e-6;
             if restored.0.iter().zip(&vector.0).all(same) {
-                return StoredVector::Counts(Blob(counts.iter().map(|&c| c as i8 as u8).collect()));
+                return StoredVector::Counts(Blob::new(counts.iter().map(|&c| c as i8 as u8).collect()));
             }
         }
-        StoredVector::Raw(Blob(vector.0.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        StoredVector::Raw(Blob::new(vector.0.iter().flat_map(|x| x.to_le_bytes()).collect()))
     }
 }
 
@@ -93,11 +93,10 @@ impl TryFrom<StoredVector> for LexicalVector {
     fn try_from(stored: StoredVector) -> Result<Self, Self::Error> {
         let vector = match stored {
             StoredVector::Counts(bytes) => normalize_l2(LexicalVector(
-                bytes.0.iter().map(|&byte| f32::from(byte as i8)).collect(),
+                bytes.iter().map(|&byte| f32::from(byte as i8)).collect(),
             )),
             StoredVector::Raw(bytes) => LexicalVector(
                 bytes
-                    .0
                     .chunks_exact(4)
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                     .collect(),

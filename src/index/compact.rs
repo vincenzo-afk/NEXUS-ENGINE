@@ -6,8 +6,9 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::ops::{Deref, DerefMut};
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::ops::{Deref, DerefMut, Range};
+use std::sync::{Arc, OnceLock};
 
 /// A hash map keyed by document ID. IDs are assigned sequentially by Nexus
 /// itself, so they need mixing but not protection against crafted keys.
@@ -34,13 +35,92 @@ impl Hasher for IdHasher {
     }
 }
 
-/// Bytes serialized as one block rather than element by element.
-#[derive(Debug, Default, Clone)]
-pub struct Blob(pub Vec<u8>);
+/// Where the bytes of a [`Blob`] are kept.
+enum Source {
+    Memory(Vec<u8>),
+    /// An index file the system reads from disk as needed, and may forget
+    /// again when memory is short.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(memmap2::Mmap),
+}
+
+impl Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Memory(bytes) => bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::File(map) => map,
+        }
+    }
+}
+
+/// Bytes serialized as one block rather than element by element. Copies and
+/// parts share the same memory.
+#[derive(Clone)]
+pub struct Blob {
+    source: Arc<Source>,
+    range: Range<usize>,
+}
+
+impl Blob {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Blob { range: 0..bytes.len(), source: Arc::new(Source::Memory(bytes)) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_file(map: memmap2::Mmap) -> Self {
+        Blob { range: 0..map.len(), source: Arc::new(Source::File(map)) }
+    }
+
+    /// The part at `range`; `None` if that is not inside.
+    pub fn part(&self, range: Range<usize>) -> Option<Self> {
+        self.get(range.clone())?;
+        let start = self.range.start;
+        Some(Blob { source: Arc::clone(&self.source), range: start + range.start..start + range.end })
+    }
+
+    /// Deserializes a value from these bytes. Blobs inside it share them
+    /// instead of being copied.
+    pub fn decode<T: DeserializeOwned>(&self) -> bincode::Result<T> {
+        struct Restore(Option<Blob>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DECODING.with(|decoding| *decoding.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(DECODING.with(|decoding| decoding.borrow_mut().replace(self.clone())));
+        bincode::deserialize(self)
+    }
+}
+
+thread_local! {
+    /// What [`Blob::decode`] is reading, as deserializers cannot pass it on.
+    static DECODING: RefCell<Option<Blob>> = const { RefCell::new(None) };
+}
+
+impl Default for Blob {
+    fn default() -> Self {
+        Blob::new(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for Blob {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Blob({} bytes)", self.len())
+    }
+}
+
+impl Deref for Blob {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.source[self.range.clone()]
+    }
+}
 
 impl Serialize for Blob {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.0)
+        serializer.serialize_bytes(self)
     }
 }
 
@@ -53,13 +133,19 @@ impl<'de> Deserialize<'de> for Blob {
                 f.write_str("a byte buffer")
             }
             fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Blob, E> {
-                Ok(Blob(bytes.to_vec()))
+                let shared = DECODING.with(|decoding| {
+                    let decoding = decoding.borrow();
+                    let whole = decoding.as_ref()?;
+                    let start = (bytes.as_ptr() as usize).checked_sub(whole.as_ptr() as usize)?;
+                    whole.part(start..start.checked_add(bytes.len())?)
+                });
+                Ok(shared.unwrap_or_else(|| Blob::new(bytes.to_vec())))
             }
             fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Blob, E> {
-                Ok(Blob(bytes))
+                Ok(Blob::new(bytes))
             }
         }
-        deserializer.deserialize_byte_buf(BlobVisitor)
+        deserializer.deserialize_bytes(BlobVisitor)
     }
 }
 
@@ -113,7 +199,8 @@ impl<T: DeserializeOwned + Default> Deref for Lazy<T> {
             // The file checksum was verified before this section was handed
             // over, so a failure is a bug. Falling back to an empty section
             // would silently erase the user's data on the next save.
-            Some(blob) => bincode::deserialize(&blob.0)
+            Some(blob) => blob
+                .decode()
                 .expect("index section passed its checksum but could not be decoded"),
             None => T::default(),
         })
@@ -134,7 +221,7 @@ impl<T: Serialize + DeserializeOwned + Default> Serialize for Lazy<T> {
             return blob.serialize(serializer);
         }
         let value: &T = self;
-        Blob(bincode::serialize(value).map_err(serde::ser::Error::custom)?).serialize(serializer)
+        Blob::new(bincode::serialize(value).map_err(serde::ser::Error::custom)?).serialize(serializer)
     }
 }
 
@@ -161,6 +248,20 @@ mod tests {
         }
         assert_eq!(take_varint(&mut rest), None);
         assert_eq!(take_varint(&mut [0xFFu8; 8].as_slice()), None);
+    }
+
+    #[test]
+    fn blobs_inside_a_decoded_value_share_its_bytes() {
+        let file = Blob::new(bincode::serialize(&(7u32, Blob::new(b"postings".to_vec()))).unwrap());
+        let (number, inside): (u32, Blob) = file.decode().unwrap();
+        assert_eq!((number, &inside[..]), (7, &b"postings"[..]));
+        assert!(Arc::ptr_eq(&file.source, &inside.source));
+        assert_eq!(&inside.part(4..8).unwrap()[..], b"ings");
+        assert!(inside.part(4..9).is_none());
+        // Read any other way, they are copies.
+        let (_, copied): (u32, Blob) = bincode::deserialize(&file).unwrap();
+        assert_eq!(&copied[..], b"postings");
+        assert!(!Arc::ptr_eq(&file.source, &copied.source));
     }
 
     #[test]

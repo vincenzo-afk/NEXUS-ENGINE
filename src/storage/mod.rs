@@ -11,6 +11,7 @@ pub mod content_cache;
 mod v3;
 
 use crate::error::{NexusError, Result};
+use crate::index::compact::Blob;
 use crate::index::{Index, INDEX_FORMAT_VERSION};
 use log::{debug, info, warn};
 use std::io::{Read, Write};
@@ -97,6 +98,18 @@ pub fn save(index: &Index, path: &Path) -> Result<()> {
 /// [`NexusError::CorruptIndex`] if the magic number, version, checksum, or
 /// declared length do not match what is actually on disk.
 pub fn load(path: &Path) -> Result<Index> {
+    load_from(path, false)
+}
+
+/// Like [`load`], but leaves most of the index on disk, where the system
+/// reads the parts that searches need. For servers with little memory whose
+/// index does not change while they run. Reading all of it to compare its
+/// checksum would defeat the purpose; `nexus stats` does that beforehand.
+pub fn load_from_disk(path: &Path) -> Result<Index> {
+    load_from(path, true)
+}
+
+fn load_from(path: &Path, from_disk: bool) -> Result<Index> {
     info!("loading index from {}", path.display());
     let mut file = std::fs::File::open(path).map_err(|e| NexusError::io(path, e))?;
 
@@ -143,6 +156,16 @@ pub fn load(path: &Path) -> Result<Index> {
             "declared payload length {payload_len} does not match available payload bytes {remaining_len}",
         )));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if from_disk && version == INDEX_FORMAT_VERSION {
+        // SAFETY: Nexus never changes an index file, but puts a new one in its
+        // place, and whoever hosts it is told not to either.
+        let map = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|e| NexusError::io(path, e))?;
+        let payload = Blob::from_file(map).part(HEADER_LEN as usize..file_len as usize);
+        let mut index: Index = payload.unwrap_or_default().decode().map_err(NexusError::Deserialize)?;
+        index.web.forget_links();
+        return Ok(index);
+    }
     let mut payload = vec![0u8; payload_len as usize];
     file.read_exact(&mut payload).map_err(|_| {
         NexusError::CorruptIndex("payload shorter than declared length".to_string())
@@ -161,7 +184,7 @@ pub fn load(path: &Path) -> Result<Index> {
         info!("upgrading index from format v3; the next save writes v{INDEX_FORMAT_VERSION}");
         return v3::decode(&payload).map_err(NexusError::Deserialize);
     }
-    bincode::deserialize(&payload).map_err(NexusError::Deserialize)
+    Blob::new(payload).decode().map_err(NexusError::Deserialize)
 }
 
 /// Decodes a bare payload with no file header, as the browser build keeps in

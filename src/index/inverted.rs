@@ -9,7 +9,6 @@ use crate::index::compact::Blob;
 use crate::index::posting::PostingList;
 use crate::index::vocabulary::TermId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::sync::Arc;
 
 /// Maps term IDs to their posting lists.
 #[derive(Debug, Default)]
@@ -89,7 +88,7 @@ impl Serialize for InvertedIndex {
                 bytes.len() as u64
             })
             .collect();
-        (Blob(bytes), ends, self.total_token_count, self.document_count).serialize(serializer)
+        (Blob::new(bytes), ends, self.total_token_count, self.document_count).serialize(serializer)
     }
 }
 
@@ -97,14 +96,13 @@ impl<'de> Deserialize<'de> for InvertedIndex {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (bytes, ends, total_token_count, document_count) =
             <(Blob, Vec<u64>, u64, u32)>::deserialize(deserializer)?;
-        let bytes = Arc::new(bytes.0);
         let mut start = 0usize;
         let postings = ends
             .into_iter()
             .map(|end| {
                 let range = start..end as usize;
                 start = range.end;
-                PostingList::from_packed(&bytes, range)
+                PostingList::from_packed(bytes.part(range)?)
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| serde::de::Error::custom("invalid posting list offsets"))?;

@@ -52,7 +52,7 @@ impl From<Vocabulary> for Stored {
     fn from(vocabulary: Vocabulary) -> Self {
         vocabulary.sorted();
         Stored {
-            text: Blob(vocabulary.text.into_bytes()),
+            text: Blob::new(vocabulary.text.into_bytes()),
             ends: vocabulary.ends,
             sorted: vocabulary.sorted.into_inner().unwrap_or_default(),
         }
@@ -63,7 +63,7 @@ impl TryFrom<Stored> for Vocabulary {
     type Error = &'static str;
 
     fn try_from(stored: Stored) -> Result<Self, Self::Error> {
-        let text = String::from_utf8(stored.text.0).map_err(|_| "vocabulary is not UTF-8")?;
+        let text = String::from_utf8(stored.text.to_vec()).map_err(|_| "vocabulary is not UTF-8")?;
         let count = stored.ends.len();
         let ordered = stored.ends.windows(2).all(|pair| pair[0] <= pair[1]);
         let on_boundaries = stored.ends.iter().all(|&end| text.is_char_boundary(end as usize));

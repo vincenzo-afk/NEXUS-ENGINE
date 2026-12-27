@@ -575,6 +575,8 @@ type FileStamp = Option<(std::time::SystemTime, u64)>;
 /// `crawl` saves a new one, so a running server never needs a restart.
 struct LiveIndex {
     path: PathBuf,
+    /// See [`crate::storage::load_from_disk`].
+    from_disk: bool,
     current: std::sync::RwLock<Arc<Snapshot>>,
     stamp: std::sync::Mutex<FileStamp>,
 }
@@ -587,19 +589,24 @@ impl LiveIndex {
         Some((metadata.modified().ok()?, metadata.len()))
     }
 
-    fn open(path: PathBuf) -> Result<Self> {
+    fn open(path: PathBuf, from_disk: bool) -> Result<Self> {
         // Taken before loading: a save in between is then seen as a change.
         let stamp = Self::stamp_of(&path);
         let index = if crate::storage::exists(&path) {
-            crate::storage::load(&path)?
+            Self::load(&path, from_disk)?
         } else {
             Index::new()
         };
         Ok(LiveIndex {
             path,
+            from_disk,
             current: std::sync::RwLock::new(Arc::new(Snapshot::new(index))),
             stamp: std::sync::Mutex::new(stamp),
         })
+    }
+
+    fn load(path: &std::path::Path, from_disk: bool) -> Result<Index> {
+        if from_disk { crate::storage::load_from_disk(path) } else { crate::storage::load(path) }
     }
 
     fn current(&self) -> Arc<Snapshot> {
@@ -615,7 +622,7 @@ impl LiveIndex {
             return false;
         }
         *known = stamp;
-        match crate::storage::load(&self.path) {
+        match Self::load(&self.path, self.from_disk) {
             Ok(index) => {
                 let snapshot = Arc::new(Snapshot::new(index));
                 info!("serving updated index with {} documents", snapshot.index.document_count());
@@ -642,7 +649,7 @@ impl LiveIndex {
 /// current thread forever (or until the process is killed).
 pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, options: ServeOptions) -> Result<()> {
     let options = Arc::new(options);
-    let live = Arc::new(LiveIndex::open(config.index_path.clone())?);
+    let live = Arc::new(LiveIndex::open(config.index_path.clone(), options.public)?);
     LiveIndex::follow(Arc::clone(&live));
     let content_cache = Arc::new(ContentCache::new(config.content_cache_dir.clone()));
     let ranking = Arc::new(config.ranking.clone());
@@ -1606,7 +1613,7 @@ fn run_search(
             };
 
             let reliability = web_meta.map(|m| {
-                crate::ranking::reliability::compute(m, m.in_degree(), index.web.len(), ranking)
+                crate::ranking::reliability::compute(m, index.web.in_degree(r.doc_id), index.web.len(), ranking)
             });
 
             ApiResult {
@@ -2102,7 +2109,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-live-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("index.bin");
-        let live = LiveIndex::open(path.clone()).unwrap();
+        let live = LiveIndex::open(path.clone(), false).unwrap();
         assert_eq!(live.current().index.document_count(), 0);
         assert!(!live.refresh(), "nothing saved yet");
 
