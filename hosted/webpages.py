@@ -10,6 +10,12 @@ web, as an import file for `nexus import`.
                                       best domains the pages next to them
     webpages.py fetch <per second>    those pages (JSON on standard input) with
                                       their text
+    webpages.py archive <domains> <n> <of> <files>
+                                      the good pages in the n-th share of so
+                                      many whole files of the archive
+    webpages.py merge <count> <files...>
+                                      the best of all those pages, only so many
+                                      of each site
     webpages.py visit <domains> <chosen> <n> <of>
                                       the home pages that the archive lacks, from
                                       the n-th share of the sites themselves
@@ -24,6 +30,7 @@ import concurrent.futures
 import gzip
 import html
 import http.client
+import io
 import json
 import re
 import sys
@@ -239,6 +246,99 @@ def fetch_all(per_second):
     print(f"{len(chosen)} chosen, {kept} kept, {failed} failed", file=sys.stderr)
 
 
+def is_worth_reading(address):
+    """Whether an address looks like a page of its own, not a list or a chore."""
+    path = address.path.lower()
+    return (
+        not address.query
+        and len(path) <= 120
+        and path.count("/") <= 6
+        and not re.search(UNREADABLE, path)
+        and not re.search(r"\.(xml|json|txt|pdf|jpe?g|png|gif|css|js|zip|csv)$", path)
+        and not ADULT.search(address.netloc + path)
+    )
+
+
+def read_file(path, wanted):
+    """The good pages in one file of the archive, read as it arrives."""
+    kept = []
+    seen = int(time.mktime(time.strptime(re.search(r"-(\d{14})-", path)[1], "%Y%m%d%H%M%S")))
+    with urllib.request.urlopen(urllib.request.Request(DATA + path, headers=AGENT), timeout=120) as response:
+        with gzip.GzipFile(fileobj=io.BufferedReader(response, 1 << 20)) as records:
+            while line := records.readline():
+                if not line.startswith(b"WARC/"):
+                    continue
+                about = {}
+                while (line := records.readline()).strip():
+                    name, _, value = line.partition(b":")
+                    about[name.lower()] = value.strip()
+                body = records.read(int(about[b"content-length"]))
+                if about.get(b"warc-type") != b"response" or b"html" not in about.get(b"warc-identified-payload-type", b"html"):
+                    continue
+                url = about[b"warc-target-uri"].decode("utf-8", "replace")
+                address = urllib.parse.urlsplit(url)
+                host = address.netloc.lower()
+                labels = host.split(".")
+                domain = next((name for i in range(len(labels) - 1) if (name := ".".join(labels[i:])) in wanted), None)
+                if not domain or NOT_WANTED.search(host) or not is_worth_reading(address):
+                    continue
+                headers, _, content = body.partition(b"\r\n\r\n")
+                if not re.match(rb"HTTP/\S+ 200", headers):
+                    continue
+                is_home = address.path in ("", "/") and host in (domain, "www." + domain)
+                found = {"url": url, "home": is_home, "place": wanted[domain][0], "seen": seen}
+                try:
+                    if page := page_of(found, headers, content):
+                        kept.append({**page, "domain": domain})
+                except Exception as error:  # One broken page must not lose the others.
+                    print(f"{url[:100]}: {type(error).__name__} {error}"[:300], file=sys.stderr)
+    return kept
+
+
+def archive(domains_file, share, of, count):
+    crawl = json.loads(fetch(INDEX + "collinfo.json"))[0]["id"]
+    paths = gzip.decompress(fetch(f"{DATA}crawl-data/{crawl}/warc.paths.gz")).decode().split()
+    # Each file is a sample of the whole crawl, so any will do.
+    paths = [paths[i * len(paths) // count] for i in range(share, count, of)]
+    wanted = wanted_domains(domains_file, [(250000, 1)])
+    with concurrent.futures.ProcessPoolExecutor() as pool:
+        reading = {pool.submit(read_file, path, wanted): path for path in paths}
+        for done in concurrent.futures.as_completed(reading):
+            try:
+                kept = done.result()
+            except (OSError, EOFError, zlib.error, http.client.HTTPException) as error:
+                print(f"{reading[done]}: {type(error).__name__} {error}", file=sys.stderr)
+                continue
+            for page in kept:
+                print(json.dumps(page, ensure_ascii=False))
+            print(f"{reading[done]}: {len(kept)} kept", file=sys.stderr)
+
+
+def merge(count, files):
+    """Well placed sites may have more pages; the shortest addresses go first."""
+    places = []
+    for file in files:
+        with open(file, encoding="utf-8") as lines:
+            for number, line in enumerate(lines):
+                page = json.loads(line)
+                places.append((page["place"], page["domain"], not page["home"], len(page["url"]), file, number))
+    places.sort()
+    chosen, of_site = {}, {}
+    for place, domain, _, _, file, number in places:
+        limit = 200 if place <= 1000 else 60 if place <= 10000 else 20
+        of_site[domain] = of_site.get(domain, 0) + 1
+        if of_site[domain] <= limit and count > 0:
+            chosen.setdefault(file, set()).add(number)
+            count -= 1
+    for file, numbers in chosen.items():
+        with open(file, encoding="utf-8") as lines:
+            for number, line in enumerate(lines):
+                if number in numbers:
+                    page = json.loads(line)
+                    del page["domain"]
+                    print(json.dumps(page, ensure_ascii=False))
+
+
 def home_of(domain, place):
     """Visits the home page of a site, if its robots.txt allows that."""
     for host in ("www." + domain, domain):
@@ -308,6 +408,10 @@ if __name__ == "__main__":
         choose(arguments[0], arguments[1:])
     elif command == "fetch":
         fetch_all(float(arguments[0]))
+    elif command == "archive":
+        archive(arguments[0], *map(int, arguments[1:4]))
+    elif command == "merge":
+        merge(int(arguments[0]), arguments[1:])
     elif command == "visit":
         visit(arguments[0], arguments[1], int(arguments[2]), int(arguments[3]))
     else:
