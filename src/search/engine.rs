@@ -341,8 +341,10 @@ fn search_with_personalization(
     // With a page that has every word, those without the most telling one are
     // about something else: "asyncio gather" is not about gatherers. Those
     // about one of the words stay: "Telephone" for "who invented telephone".
+    // Nor need a page about one side of a comparison mention the other.
+    let compares = typed_words(query).into_iter().any(is_comparison);
     let telling = evaluator.optional.iter().min_by_key(|word| word.slot.map_or(0, |slot| evaluator.terms[slot as usize].document_frequency));
-    if let Some(telling) = telling.filter(|_| ranked.iter().any(|result| result.missing.is_empty())) {
+    if let Some(telling) = telling.filter(|_| !compares && ranked.iter().any(|result| result.missing.is_empty())) {
         let telling = telling.text.to_string();
         let words = title_words(query, &evaluator);
         ranked.retain(|result| {
@@ -656,6 +658,7 @@ fn has_initials(title: &str, word: &str) -> bool {
 fn favour_compared(ranked: &mut [Ranked], query: &QueryNode) {
     const LOOK_AT: usize = 1000;
     const BOOST: f32 = 20.0;
+    const FORGIVEN: f32 = 0.7;
     let typed = typed_words(query);
     let Some(middle) = typed.iter().position(|word| is_comparison(word)) else { return };
     let forms = |words: &[&str]| -> Vec<Vec<String>> {
@@ -680,8 +683,9 @@ fn favour_compared(ranked: &mut [Ranked], query: &QueryNode) {
         let is_side = |name: &str| sides.iter().any(|side| title_is_query(name, side.iter().map(Vec::as_slice)));
         let is_short_for = |side: &[&str]| matches!(side, [word] if has_initials(&result.metadata.file_name, word));
         if names.lines().any(is_side) || is_short_for(&typed[..middle]) || is_short_for(&typed[middle + 1..]) {
-            // Being about one of the two, it need not mention the other.
-            result.explanation.final_score *= BOOST;
+            // Being about one of the two, it need hardly mention the other. That
+            // it does still tells comets from an aircraft of that name.
+            result.explanation.final_score *= BOOST / result.incomplete.powf(FORGIVEN);
         }
     }
 }
@@ -782,6 +786,8 @@ struct Ranked<'a> {
     best_chunk_span: Option<(u32, u32)>,
     title_is_query: bool,
     missing: Vec<String>,
+    /// What the score was multiplied by for lacking them.
+    incomplete: f32,
 }
 
 impl Ranked<'_> {
@@ -855,6 +861,7 @@ fn rank<'a>(
     let query_weight = terms.iter().map(|term| term.weight).sum::<f32>() + unknown * scorer.term_weight(1);
     let typed = typed_words(query);
     let is_question = typed.len() > 2 && matches!(typed[0], "how" | "why" | "who" | "what" | "when" | "where" | "which");
+    let compares = typed.iter().any(|word| is_comparison(word));
     let total_weight: f32 = evaluator.optional.iter().map(optional_weight).sum();
     let site_name = as_site_name(query);
     let title_words = title_words(query, evaluator);
@@ -898,6 +905,10 @@ fn rank<'a>(
                 missing.push(word.text.to_string());
                 coverage -= optional_weight(word) / total_weight;
             }
+        }
+        // One side of a comparison is half of it, however common its name.
+        if compares {
+            coverage = f32::max(coverage, 0.5);
         }
         // A page on towers is no answer to "eiffel tower".
         if !missing.is_empty() && coverage < MIN_COVERAGE {
@@ -950,9 +961,11 @@ fn rank<'a>(
         if subject > 0.0 {
             explanation.final_score *= 1.0 + subject;
         }
+        let mut incomplete = 1.0;
         if !missing.is_empty() {
             let power = if subject > 0.0 { 2.0 } else { 4.0 };
-            explanation.final_score *= coverage.powf(power);
+            incomplete = coverage.powf(power);
+            explanation.final_score *= incomplete;
         }
         // The Titanic was the largest liner on the ocean, but is not what
         // "largest ocean" is about.
@@ -1011,6 +1024,7 @@ fn rank<'a>(
             best_chunk_span,
             title_is_query,
             missing,
+            incomplete,
         });
     }
     ranked
@@ -1282,6 +1296,13 @@ mod tests {
         search(index, &ast, &config, 0, 50, None, mode, None)
     }
 
+    /// As the API searches: pages may lack some of the words.
+    fn search_as_typed(index: &Index, query: &str) -> SearchOutcome {
+        let ast = crate::query::parse(query).unwrap();
+        let config = crate::config::RankingConfig { partial_matches: true, ..Default::default() };
+        search(index, &ast, &config, 0, 50, None, SearchMode::Web, None)
+    }
+
     #[test]
     fn title_is_query_ignores_site_names_and_word_order() {
         let is = |title, terms: &[&'static str]| {
@@ -1323,7 +1344,15 @@ mod tests {
         for i in 0..12 {
             index_web(&mut index, &format!("https://b.example/{i}"), "Home routers", "The settings of a router list which ports are open for tcp and udp, next to the name of the network, its password and the hours in which children may use it.");
         }
-        let found = parse_and_search(&index, "tcp vs udp", SearchMode::Web);
+        // With "tcp" on every page, the one about it has little of the query's
+        // weight, but is still half of the comparison.
+        let found = search_as_typed(&index, "tcp vs udp");
+        assert!(found.results.iter().any(|result| result.doc_id == tcp));
+
+        for i in 0..40 {
+            index_web(&mut index, &format!("https://c.example/{i}"), "Gardening", "When to sow carrots and how much water they need.");
+        }
+        let found = search_as_typed(&index, "tcp vs udp");
         assert_eq!(found.results[0].doc_id, tcp);
     }
 
@@ -1334,7 +1363,7 @@ mod tests {
         for i in 0..5 {
             index_web(&mut index, &format!("https://b.example/{i}"), "Foraging", "How people gather berries.");
         }
-        let found = parse_and_search(&index, "asyncio gather", SearchMode::Web);
+        let found = search_as_typed(&index, "asyncio gather");
         assert_eq!(found.results.iter().map(|result| result.doc_id).collect::<Vec<_>>(), [about]);
     }
 
