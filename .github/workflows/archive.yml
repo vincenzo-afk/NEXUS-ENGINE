@@ -4,10 +4,6 @@ name: Whole archive
 # known websites, as the "archive" release from which the "Web index" workflow
 # builds the index. Each file is a sample of the whole web.
 on:
-  # Only a trial, which publishes nothing; see below.
-  push:
-    branches: [whole-archive]
-    paths: [".github/workflows/archive.yml", "hosted/webpages.py"]
   workflow_dispatch:
     inputs:
       files:
@@ -25,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FILES: ${{ inputs.files || '400' }}
-  PAGES: ${{ inputs.pages || '400000' }}
+  FILES: ${{ inputs.files }}
+  PAGES: ${{ inputs.pages }}
 
 jobs:
   lists:
