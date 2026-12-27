@@ -11,7 +11,7 @@
     articles.py select <count> <own sites> <folder>
                                            what to import: the files above,
                                            with cookbook.jsonl, health.jsonl,
-                                           webpages.jsonl,
+                                           webpages.jsonl, archive.jsonl,
                                            hindi.jsonl and tamil.jsonl (picked
                                            articles)
 
@@ -258,7 +258,10 @@ def web_pages(folder, weights):
     """The pages of webpages.py by address, home pages as sought after as the
     articles in the same place, and the others less."""
     pages, seen = {}, set()
-    with open(f"{folder}/webpages.jsonl", encoding="utf-8") as lines:
+    # Those of the whole archive last: of the same page, the first one counts.
+    names = [name for name in ("webpages", "archive") if os.path.exists(f"{folder}/{name}.jsonl")]
+    for name in names:
+        lines = open(f"{folder}/{name}.jsonl", encoding="utf-8")
         for line in lines:
             page = json.loads(line)
             place, home = page.pop("place"), page.pop("home")
