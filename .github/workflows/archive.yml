@@ -4,7 +4,7 @@ name: Whole archive
 # known websites, as the "archive" release from which the "Web index" workflow
 # builds the index. Each file is a sample of the whole web.
 on:
-  # Only a trial with a few files; see below.
+  # Only a trial, which publishes nothing; see below.
   push:
     branches: [whole-archive]
     paths: [".github/workflows/archive.yml", "hosted/webpages.py"]
@@ -25,12 +25,33 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FILES: ${{ inputs.files || '20' }}
+  FILES: ${{ inputs.files || '400' }}
   PAGES: ${{ inputs.pages || '400000' }}
 
 jobs:
+  lists:
+    name: Lists
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: List the best connected domains and the files to read
+        run: |
+          python3 hosted/webpages.py domains 250000 > domains.txt
+          python3 hosted/webpages.py files "$FILES" > files.txt
+          [ "$(wc -l < domains.txt)" -eq 250000 ]
+          [ "$(wc -l < files.txt)" -eq "$FILES" ]
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: lists
+          path: "*.txt"
+          retention-days: 3
+
   read:
     name: Read
+    needs: lists
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
@@ -42,14 +63,16 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Fetch the lists
+        uses: actions/download-artifact@v4
+        with:
+          name: lists
       - name: Install tools
         run: pip install trafilatura
       - name: Read the files
         run: |
-          python hosted/webpages.py domains 250000 > domains.txt
-          [ "$(wc -l < domains.txt)" -eq 250000 ]
           mkdir pages
-          time python hosted/webpages.py archive domains.txt ${{ matrix.part }} 10 "$FILES" > pages/archive-${{ matrix.part }}.jsonl
+          time python hosted/webpages.py archive domains.txt files.txt ${{ matrix.part }} 10 > pages/archive-${{ matrix.part }}.jsonl
           ls -l pages
           wc -l pages/*.jsonl
           [ -s pages/archive-${{ matrix.part }}.jsonl ]

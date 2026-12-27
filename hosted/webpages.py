@@ -10,9 +10,10 @@ web, as an import file for `nexus import`.
                                       best domains the pages next to them
     webpages.py fetch <per second>    those pages (JSON on standard input) with
                                       their text
-    webpages.py archive <domains> <n> <of> <files>
-                                      the good pages in the n-th share of so
-                                      many whole files of the archive
+    webpages.py files <count>         so many files of the archive
+    webpages.py archive <domains> <files> <n> <of>
+                                      the good pages in the n-th share of those
+                                      whole files
     webpages.py merge <count> <files...>
                                       the best of all those pages, only so many
                                       of each site
@@ -260,7 +261,18 @@ def is_worth_reading(address):
 
 
 def read_file(path, wanted):
-    """The good pages in one file of the archive, read as it arrives."""
+    """The good pages in one file of the archive."""
+    for attempt in range(3):
+        try:
+            return read_records(path, wanted)
+        except (OSError, EOFError, zlib.error, http.client.HTTPException) as error:
+            print(f"{path}: {type(error).__name__} {error}", file=sys.stderr)
+            time.sleep(60 * (attempt + 1))
+    return []
+
+
+def read_records(path, wanted):
+    """Reads the file as it arrives, as it is too large to keep."""
     kept = []
     seen = int(time.mktime(time.strptime(re.search(r"-(\d{14})-", path)[1], "%Y%m%d%H%M%S")))
     with urllib.request.urlopen(urllib.request.Request(DATA + path, headers=AGENT), timeout=120) as response:
@@ -295,20 +307,22 @@ def read_file(path, wanted):
     return kept
 
 
-def archive(domains_file, share, of, count):
+def files(count):
     crawl = json.loads(fetch(INDEX + "collinfo.json"))[0]["id"]
     paths = gzip.decompress(fetch(f"{DATA}crawl-data/{crawl}/warc.paths.gz")).decode().split()
     # Each file is a sample of the whole crawl, so any will do.
-    paths = [paths[i * len(paths) // count] for i in range(share, count, of)]
+    for i in range(count):
+        print(paths[i * len(paths) // count])
+
+
+def archive(domains_file, files_file, share, of):
+    with open(files_file, encoding="utf-8") as lines:
+        paths = lines.read().split()[share::of]
     wanted = wanted_domains(domains_file, [(250000, 1)])
     with concurrent.futures.ProcessPoolExecutor() as pool:
         reading = {pool.submit(read_file, path, wanted): path for path in paths}
         for done in concurrent.futures.as_completed(reading):
-            try:
-                kept = done.result()
-            except (OSError, EOFError, zlib.error, http.client.HTTPException) as error:
-                print(f"{reading[done]}: {type(error).__name__} {error}", file=sys.stderr)
-                continue
+            kept = done.result()
             for page in kept:
                 print(json.dumps(page, ensure_ascii=False))
             print(f"{reading[done]}: {len(kept)} kept", file=sys.stderr)
@@ -409,7 +423,9 @@ if __name__ == "__main__":
     elif command == "fetch":
         fetch_all(float(arguments[0]))
     elif command == "archive":
-        archive(arguments[0], *map(int, arguments[1:4]))
+        archive(arguments[0], arguments[1], int(arguments[2]), int(arguments[3]))
+    elif command == "files":
+        files(int(arguments[0]))
     elif command == "merge":
         merge(int(arguments[0]), arguments[1:])
     elif command == "visit":
