@@ -11,6 +11,7 @@
     articles.py select <count> <own sites> <folder>
                                            what to import: the files above,
                                            with cookbook.jsonl, health.jsonl,
+                                           webpages.jsonl,
                                            hindi.jsonl and tamil.jsonl (picked
                                            articles)
 
@@ -23,7 +24,6 @@ import csv
 import heapq
 import html
 import io
-import itertools
 import json
 import re
 import sys
@@ -244,9 +244,41 @@ def merge(count, files):
     print(f"{len(articles)} articles, {len(taken)} official websites")
 
 
+def address_key(url):
+    return re.sub(r"^https?://(www\.)?", "", url).rstrip("/").lower()
+
+
+def web_pages(folder, weights):
+    """The pages of webpages.py by address, home pages as sought after as the
+    articles in the same place, and the others less."""
+    pages, seen = {}, set()
+    with open(f"{folder}/webpages.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            page = json.loads(line)
+            place, home = page.pop("place"), page.pop("home")
+            # Sites often have the same page at several addresses.
+            content = (urllib.parse.urlsplit(page["url"]).netloc, page["text"][:300])
+            if content in seen:
+                continue
+            seen.add(content)
+            page["weight"] = weights[min(place if home else 20000 + place * 2, len(weights) - 1)]
+            pages.setdefault(address_key(page["url"]), page)
+    return pages
+
+
 def select(count, own_sites, folder):
     """Our own list of sites, the others, and the `count` most read articles."""
     known = set()
+    # What encyclopedia articles say about the owners of the official websites,
+    # which often refuse visits by crawlers: "hotel booking" is Booking.com.
+    openings, weights = {}, []
+    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
+        for line in lines:
+            found = json.loads(line)
+            weights.append(found["weight"])
+            name = re.sub(r" \([^)]*\)$", "", found["title"].removesuffix(" - Wikipedia"))
+            openings.setdefault(name, shorten(found["text"], 700))
+    homes = web_pages(folder, weights)
     with open(own_sites, encoding="utf-8") as lines:
         for line in lines:
             site = json.loads(line)
@@ -265,10 +297,16 @@ def select(count, own_sites, folder):
             if PLACE.search(site["text"][:80]):
                 site["weight"] = 0
             site["text"] = site["text"].replace(".. Official website", ". Official website")
+            site["about"] = openings.get(title, "")
+            # The same page as its owner wrote it.
+            if home := homes.pop(address_key(site["url"]), None):
+                site["text"] = f"{site['text']}\n{home['text']}"
+                site["weight"] = max(site["weight"], home["weight"])
             print(json.dumps(site, ensure_ascii=False))
+    for page in homes.values():
+        print(json.dumps(page, ensure_ascii=False))
     # As sought after as the article in the middle of those that follow.
-    with open(f"{folder}/articles.jsonl", encoding="utf-8") as lines:
-        middle = json.loads(next(itertools.islice(lines, count // 2, None)))["weight"]
+    middle = weights[min(count, len(weights)) // 2]
     for name in ("cookbook", "health"):
         with open(f"{folder}/{name}.jsonl", encoding="utf-8") as lines:
             for line in lines:

@@ -36,11 +36,11 @@ jobs:
           path: domains.txt
           retention-days: 3
 
-  pick:
-    name: Pick
+  choose:
+    name: Choose
     needs: domains
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 40
     strategy:
       fail-fast: true
       max-parallel: 10
@@ -54,7 +54,7 @@ jobs:
         with:
           name: domains
       - name: Install tools
-        run: pip install duckdb trafilatura
+        run: pip install duckdb
       - name: Choose pages
         shell: bash
         run: |
@@ -62,13 +62,38 @@ jobs:
           python hosted/webpages.py parts ${{ matrix.part }} 20 | while read -r url; do
             curl -fsSL --retry 8 --retry-all-errors --retry-delay 20 -A "SearchIndexBot/1.0" -o "lists/$(basename "$url")" "$url"
           done
-          python hosted/webpages.py choose domains.txt lists/*.parquet > chosen.jsonl
-          wc -l chosen.jsonl
-          rm -r lists
+          python hosted/webpages.py choose domains.txt lists/*.parquet > chosen-${{ matrix.part }}.jsonl
+          wc -l chosen-*.jsonl
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: chosen-${{ matrix.part }}
+          path: chosen-*.jsonl
+          retention-days: 3
+
+  read:
+    name: Read
+    needs: choose
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the choice
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chosen-*
+          merge-multiple: true
+      - name: Install tools
+        run: pip install trafilatura
       - name: Read them
+        # The archive asks for less than 10 requests per second in total.
         run: |
           mkdir pages
-          python hosted/webpages.py fetch < chosen.jsonl > pages/${{ matrix.part }}.jsonl
+          cat chosen-*.jsonl | awk 'NR % 4 == ${{ matrix.part }}' | python hosted/webpages.py fetch 2 > pages/${{ matrix.part }}.jsonl
       - name: Keep the result
         uses: actions/upload-artifact@v4
         with:
@@ -78,7 +103,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: pick
+    needs: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -87,6 +112,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
       - name: Fetch the parts
         uses: actions/download-artifact@v4
         with:
@@ -97,7 +124,7 @@ jobs:
         run: |
           cat pages/*.jsonl > webpages.jsonl
           wc webpages.jsonl
-          [ "$(wc -l < webpages.jsonl)" -ge 50000 ]
+          [ "$(wc -l < webpages.jsonl)" -ge 25000 ]
           tar -czf webpages.tar.gz webpages.jsonl
           ls -l webpages.tar.gz
       - name: Keep the result

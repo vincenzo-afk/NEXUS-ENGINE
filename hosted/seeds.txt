@@ -154,3 +154,9 @@ https://www.gov.uk/
 https://creativecommons.org/
 https://www.eff.org/
 https://www.mozilla.org/en-US/
+
+# How to centre things, and where memory goes.
+https://developer.mozilla.org/en-US/docs/Web/CSS/How_to/Layout_cookbook/Center_an_element
+https://developer.mozilla.org/en-US/docs/Web/CSS/How_to/Layout_cookbook
+https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Solve_CSS_problems/Center_an_item
+https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Memory_management

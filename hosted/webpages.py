@@ -6,9 +6,13 @@ web, as an import file for `nexus import`.
     webpages.py parts <n> <of>        addresses of the n-th share of the lists of
                                       pages, which are sorted by site
     webpages.py choose <domains> <lists...>
-                                      which pages to take from those lists
-    webpages.py fetch                 those pages (JSON on standard input) with
+                                      the home pages in those lists, and of the
+                                      best domains the pages next to them
+    webpages.py fetch <per second>    those pages (JSON on standard input) with
                                       their text
+
+The archive asks everybody to stay below 10 small requests per second in total,
+so the workflow divides 8 among its jobs.
 
 Common Crawl only has pages whose sites allow it to visit them. Pages that ask
 not to be indexed or kept are left out here as well.
@@ -20,7 +24,6 @@ import json
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -30,7 +33,7 @@ DATA = "https://data.commoncrawl.org/"
 INDEX = "https://index.commoncrawl.org/"
 TEXT_LENGTH = 2500
 # Domains up to this place, and how many pages of each.
-PAGES = [(1000, 30), (10000, 8), (50000, 3)]
+PAGES = [(1000, 12), (10000, 3), (40000, 1)]
 # This many times better placed: most visitors are in India, few of whose sites
 # are among the best connected of the world.
 AT_HOME = (".in", 5)
@@ -52,6 +55,14 @@ CHORES = (
     "|contact|contact-us|contactus|careers|advertise|accessibility|cgi-bin|index.php|archive|archives|donate|press"
 )
 
+# The home page in another language or for another country is one of them.
+UNREADABLE = rf"(^|/)({CHORES})([/.]|$)|/page/|[%:;,]|^/[a-z]{{2}}([-_][a-z]{{2}})?/?$"
+ENGLISH = set("the of and to in a is for you your with on our we are that it as at be this by from or an can all".split())
+
+
+class TurnedAway(Exception):
+    """The archive does not want more requests from here."""
+
 
 def fetch(url, start=None, length=None):
     headers = dict(AGENT)
@@ -61,11 +72,24 @@ def fetch(url, start=None, length=None):
         try:
             return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60).read()
         except (OSError, EOFError) as error:
-            if isinstance(error, urllib.error.HTTPError) and error.code in (403, 404):
+            code = getattr(error, "code", 0)
+            if code == 404:
                 raise
-            # "Please slow down" comes as 503.
-            time.sleep(3 * 2**attempt)
-    raise OSError(f"cannot fetch {url[:120]}")
+            # Both 403 and 503 mean "slow down" there.
+            time.sleep(60 * (attempt + 1) if code == 403 else 10 * 2**attempt)
+    raise TurnedAway(f"cannot fetch {url[:120]}")
+
+
+def wanted_domains(file, limits):
+    """The place and the number of pages of each domain."""
+    wanted = {}
+    with open(file, encoding="utf-8") as lines:
+        for place, domain in enumerate((line.strip() for line in lines), 1):
+            counted = place / AT_HOME[1] if domain.endswith(AT_HOME[0]) else place
+            pages = next((pages for last, pages in limits if counted <= last), 0)
+            if pages:
+                wanted[domain] = (place, pages)
+    return wanted
 
 
 def domains(count):
@@ -76,7 +100,11 @@ def domains(count):
         for line in lines:
             if line.startswith(b"#"):
                 continue
-            name = ".".join(reversed(line.decode().split("\t")[4].split(".")))
+            labels = line.decode().split("\t")[4].split(".")[::-1]
+            name = ".".join(labels)
+            # "co.uk" is no site.
+            if all(len(label) == 2 or label in ("com", "org", "net", "edu", "gov", "gob", "gouv") for label in labels):
+                continue
             if NOT_WANTED.search(name) or ADULT.search(name):
                 continue
             print(name)
@@ -97,13 +125,7 @@ def choose(domains_file, lists):
 
     db = duckdb.connect()
     db.execute("create table wanted (domain varchar, place integer, pages integer)")
-    rows = []
-    with open(domains_file, encoding="utf-8") as lines:
-        for place, domain in enumerate((line.strip() for line in lines), 1):
-            counted = place / AT_HOME[1] if domain.endswith(AT_HOME[0]) else place
-            pages = next((pages for last, pages in PAGES if counted <= last), 0)
-            if pages:
-                rows.append((domain, place, pages))
+    rows = [(domain, *numbers) for domain, numbers in wanted_domains(domains_file, PAGES).items()]
     db.executemany("insert into wanted values (?, ?, ?)", rows)
     db.execute(
         """create table found (url varchar, host varchar, path varchar, domain varchar, place integer, pages integer,
@@ -118,7 +140,7 @@ def choose(domains_file, lists):
               and content_mime_detected in ('text/html', 'application/xhtml+xml')
               and warc_record_length < 1000000 and length(url_path) < 90
               and not regexp_matches(lower(url_path), ?)""",
-            [name, rf"(^|/)({CHORES})([/.]|$)|/\d{{4}}/\d|/page/|[%:;,]"],
+            [name, UNREADABLE],
         )
     # The home page, then the pages nearest to it, of the main site first.
     chosen = db.execute(
@@ -129,17 +151,17 @@ def choose(domains_file, lists):
                   len(string_split(trim(path, '/'), '/')), length(path), url) as turn
               from (select * from found qualify row_number() over
                     (partition by host, rtrim(path, '/') order by seen desc) = 1))
-        where turn <= pages"""
+        where turn <= pages and (home or pages > 1)"""
     ).fetchall()
     for url, home, place, file, start, length, seen in chosen:
         print(json.dumps({"url": url, "home": home, "place": place, "file": file, "start": start, "length": length, "seen": int(seen)}))
 
 
-def page_of(found):
+def page_of(found, headers, body):
+    """The page as a line of an import file; `None` if it is not worth having or
+    does not want to be."""
     import trafilatura
 
-    record = zlib.decompress(fetch(DATA + found["file"], found["start"], found["length"]), 31)
-    _, headers, body = record.split(b"\r\n\r\n", 2)
     if re.search(rb"(?im)^x-robots-tag:.*\b(noindex|noarchive|none)\b", headers):
         return None
     charset = re.search(rb"(?i)charset=[\"']?([\w-]+)", headers + body[:3000])
@@ -159,6 +181,10 @@ def page_of(found):
     about = line(data.get("description"))[:400]
     text = "\n".join(filter(None, (line(part) for part in (data.get("text") or "").split("\n"))))[:TEXT_LENGTH]
     everything = f"{title} {about} {text}"
+    # Every seventh word of English text is one of these.
+    words = re.findall(r"[^\W\d_]+", f"{about} {text}".lower())
+    if len(words) >= 20 and sum(word in ENGLISH for word in words) < len(words) / 12:
+        return None
     if not title or len(about) + len(text) < (60 if found["home"] else 250):
         return None
     # Refusals and pages without content say so in their titles.
@@ -178,14 +204,20 @@ def page_of(found):
     }
 
 
-def fetch_all():
+def fetch_all(per_second):
     chosen = [json.loads(line) for line in sys.stdin]
-    failed = 0
+    began, failed = time.time(), 0
 
-    def one(found):
+    def one(numbered):
         nonlocal failed
+        number, found = numbered
+        time.sleep(max(0, began + number / per_second - time.time()))
         try:
-            return page_of(found)
+            record = zlib.decompress(fetch(DATA + found["file"], found["start"], found["length"]), 31)
+            _, headers, body = record.split(b"\r\n\r\n", 2)
+            return page_of(found, headers, body)
+        except TurnedAway:
+            raise
         except Exception as error:  # One broken page must not lose the others.
             failed += 1
             if failed <= 20:
@@ -193,15 +225,12 @@ def fetch_all():
             return None
 
     kept = 0
-    # Few at a time: the archive is a charity's.
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for page in pool.map(one, chosen):
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for page in pool.map(one, enumerate(chosen)):
             if page:
                 kept += 1
                 print(json.dumps(page, ensure_ascii=False))
     print(f"{len(chosen)} chosen, {kept} kept, {failed} failed", file=sys.stderr)
-    if failed * 5 > len(chosen):
-        raise SystemExit("too many pages could not be read")
 
 
 if __name__ == "__main__":
@@ -214,6 +243,6 @@ if __name__ == "__main__":
     elif command == "choose":
         choose(arguments[0], arguments[1:])
     elif command == "fetch":
-        fetch_all()
+        fetch_all(float(arguments[0]))
     else:
         raise SystemExit(__doc__)

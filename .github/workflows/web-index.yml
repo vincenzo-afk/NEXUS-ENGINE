@@ -1,8 +1,8 @@
 name: Web index
 
-# Crawls the listed sites and adds the "articles" release (see articles.yml):
-# together the pages the hosted site searches. On main the result is published as
-# the "web-index" release, which the next deployment picks up; on a pull
+# Crawls the listed sites and adds the "articles" and "webpages" releases (see
+# articles.yml and webpages.yml): together the pages the hosted site searches.
+# On main the result is published as the "web-index" release, which the next deployment picks up; on a pull
 # request it is only built and kept as an artifact. Every Monday it runs again
 # and redeploys the site, so that results stay current.
 on:
@@ -61,7 +61,9 @@ jobs:
           sudo install -d -o "$USER" /data
           gh release download articles --pattern articles.tar.gz
           tar -xzf articles.tar.gz -C import
-          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 150000
+          gh release download webpages --pattern webpages.tar.gz
+          tar -xzf webpages.tar.gz -C import
+          NEXUS_BIN=target/release/nexus sh hosted/build-index.sh hosted /data import 100000
           tar -czf web-index.tar.gz -C /data index.nxi pages
           ls -l web-index.tar.gz
       - name: Keep the result
@@ -96,6 +98,7 @@ jobs:
         # Every push to main deploys the site. This one starts no workflow,
         # because GitHub ignores pushes made with a workflow's own token.
         run: |
+          git pull -q --ff-only
           date -u +%Y-%m-%dT%H:%MZ > hosted/index-date.txt
           git add hosted/index-date.txt
           git config user.name "github-actions[bot]"
