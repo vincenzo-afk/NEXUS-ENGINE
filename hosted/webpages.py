@@ -10,6 +10,9 @@ web, as an import file for `nexus import`.
                                       best domains the pages next to them
     webpages.py fetch <per second>    those pages (JSON on standard input) with
                                       their text
+    webpages.py visit <domains> <chosen> <n> <of>
+                                      the home pages that the archive lacks, from
+                                      the n-th share of the sites themselves
 
 The archive asks everybody to stay below 10 small requests per second in total,
 so the workflow divides 8 among its jobs.
@@ -20,12 +23,15 @@ not to be indexed or kept are left out here as well.
 import concurrent.futures
 import gzip
 import html
+import http.client
 import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.robotparser
 import zlib
 
 AGENT = {"User-Agent": "Mozilla/5.0 (compatible; SearchIndexBot/1.0; small curated index)"}
@@ -233,6 +239,64 @@ def fetch_all(per_second):
     print(f"{len(chosen)} chosen, {kept} kept, {failed} failed", file=sys.stderr)
 
 
+def home_of(domain, place):
+    """Visits the home page of a site, if its robots.txt allows that."""
+    for host in ("www." + domain, domain):
+        try:
+            try:
+                rules = open_page(f"https://{host}/robots.txt")[2].decode("utf-8", "replace")
+            except urllib.error.HTTPError as error:
+                # No rules, unless even asking for them is refused.
+                if error.code in (401, 403, 429) or error.code >= 500:
+                    return None
+                rules = ""
+            robots = urllib.robotparser.RobotFileParser()
+            robots.parse(rules.splitlines())
+            if not robots.can_fetch("SearchIndexBot", f"https://{host}/"):
+                return None
+            url, headers, body = open_page(f"https://{host}/")
+        except urllib.error.HTTPError:
+            return None
+        except (OSError, ValueError, http.client.HTTPException):
+            continue
+        # Some domains only lead to another site.
+        address = urllib.parse.urlsplit(url)
+        if not f".{address.hostname}".endswith("." + domain) or "html" not in headers.get("Content-Type", "").lower():
+            return None
+        found = {"url": f"https://{address.hostname}/", "home": True, "place": place, "seen": int(time.time())}
+        return page_of(found, str(headers).encode(), body)
+    return None
+
+
+def open_page(url):
+    request = urllib.request.Request(url, headers={**AGENT, "Accept": "text/html,*/*", "Accept-Language": "en"})
+    with urllib.request.urlopen(request, timeout=12) as reply:
+        return reply.url, reply.headers, reply.read(3_000_000)
+
+
+def visit(domains_file, chosen_file, share, of):
+    with open(chosen_file, encoding="utf-8") as lines:
+        chosen = (json.loads(line) for line in lines)
+        known = {urllib.parse.urlsplit(page["url"]).hostname.removeprefix("www.") for page in chosen if page["home"]}
+    missing = [(domain, place) for domain, (place, _) in wanted_domains(domains_file, PAGES).items() if domain not in known]
+    missing = missing[share::of]
+
+    def one(site):
+        try:
+            return home_of(*site)
+        except Exception:  # Other people's servers can answer in any way.
+            return None
+
+    kept = 0
+    # Each request goes to another site.
+    with concurrent.futures.ThreadPoolExecutor(32) as pool:
+        for page in pool.map(one, missing):
+            if page:
+                kept += 1
+                print(json.dumps(page, ensure_ascii=False))
+    print(f"{len(missing)} missing, {kept} kept", file=sys.stderr)
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     command, arguments = sys.argv[1], sys.argv[2:]
@@ -244,5 +308,7 @@ if __name__ == "__main__":
         choose(arguments[0], arguments[1:])
     elif command == "fetch":
         fetch_all(float(arguments[0]))
+    elif command == "visit":
+        visit(arguments[0], arguments[1], int(arguments[2]), int(arguments[3]))
     else:
         raise SystemExit(__doc__)

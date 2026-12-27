@@ -1,15 +1,13 @@
 name: Web pages
 
-# Picks pages of well known websites from Common Crawl's public archive and
+# Picks pages of well known websites from Common Crawl's public archive, visits
+# the home pages it lacks, and
 # publishes them as the "webpages" release, from which the "Web index" workflow
 # builds the index. The lists of pages are 200 GB, so this runs once a month.
 on:
   schedule:
     - cron: "23 2 5 * *"
   workflow_dispatch:
-  push: # TRIAL
-    branches: [harder-searches]
-    paths: [.github/workflows/webpages.yml]
 
 permissions:
   contents: read
@@ -101,9 +99,43 @@ jobs:
           path: pages
           retention-days: 3
 
+  visit:
+    name: Visit
+    needs: choose
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Fetch the domains
+        uses: actions/download-artifact@v4
+        with:
+          name: domains
+      - name: Fetch the choice
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chosen-*
+          merge-multiple: true
+      - name: Install tools
+        run: pip install trafilatura
+      - name: Visit the sites themselves
+        run: |
+          mkdir pages
+          cat chosen-*.jsonl > chosen.jsonl
+          timeout 80m python hosted/webpages.py visit domains.txt chosen.jsonl ${{ matrix.part }} 6 > pages/visited-${{ matrix.part }}.jsonl
+      - name: Keep the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-visited-${{ matrix.part }}
+          path: pages
+          retention-days: 3
+
   publish:
     name: Publish
-    needs: read
+    needs: [read, visit]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
