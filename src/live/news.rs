@@ -84,6 +84,10 @@ pub struct Article {
     title_words: HashSet<String>,
     #[serde(skip)]
     other_words: HashSet<String>,
+    /// What the publisher files the story under: the "cricket" of
+    /// example.com/sport/cricket/some-story.
+    #[serde(skip)]
+    sections: HashSet<String>,
     /// How many other publishers report the same.
     #[serde(skip)]
     also_reported: usize,
@@ -101,6 +105,9 @@ pub struct Report {
 #[derive(Debug, Serialize)]
 pub struct Page {
     pub total: usize,
+    /// What was searched for instead, if the words as typed found nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrected_to: Option<String>,
     pub topics: &'static [&'static str],
     pub articles: Vec<Article>,
 }
@@ -169,6 +176,7 @@ fn read(source: &'static str, topic: &'static str, xml: &str) -> Vec<Article> {
             Some(Article {
                 title_words: words(&title).collect(),
                 other_words: words(&excerpt).collect(),
+                sections: sections(source, &url),
                 title,
                 url,
                 source,
@@ -199,7 +207,17 @@ fn without_tracking(address: &str) -> Option<String> {
     Some(url.into())
 }
 
-fn shorten(text: &str, length: usize) -> String {
+fn sections(source: &str, url: &str) -> HashSet<String> {
+    let url = url::Url::parse(url).ok();
+    let path: Vec<&str> = url.iter().filter_map(url::Url::path_segments).flatten().collect();
+    // The last part names the story itself.
+    let folders = path[..path.len().saturating_sub(1)].iter().map(|folder| folder.to_lowercase());
+    // Everything there is about it, so no address says so.
+    let only = (source == "ESPNcricinfo").then(|| "cricket".to_string());
+    folders.chain(only).collect()
+}
+
+pub(super) fn shorten(text: &str, length: usize) -> String {
     let Some((end, _)) = text.char_indices().nth(length) else { return text.to_string() };
     let cut = &text[..end];
     format!("{}…", cut.rsplit_once(' ').map_or(cut, |(start, _)| start))
@@ -235,6 +253,9 @@ impl Issue {
     /// Stories with all words of `query`, or all stories if it has none; the
     /// most fitting, recent and widely reported first.
     pub fn find(&self, query: &str, topic: Option<&str>, offset: usize, limit: usize, now: i64) -> Page {
+        /// With this many stories about something, those that only mention it
+        /// are left out.
+        const ENOUGH: usize = 5;
         // "latest news about india" asks for India.
         let asked: Vec<Vec<String>> = words(query)
             .filter(|word| !matches!(word.as_str(), "news" | "latest" | "headlines" | "today" | "breaking"))
@@ -244,31 +265,44 @@ impl Issue {
                 forms
             })
             .collect();
-        let mut found: Vec<(f64, Article)> = self
+        let mut central = 0;
+        let mut found: Vec<(f64, bool, Article)> = self
             .articles
             .iter()
             .filter(|article| topic.is_none_or(|topic| article.topic == topic))
             .filter_map(|article| {
                 let within = |words: &HashSet<String>, forms: &[String]| forms.iter().any(|form| words.contains(form));
                 let in_title = asked.iter().filter(|forms| within(&article.title_words, forms)).count();
-                if !asked.iter().all(|f| within(&article.title_words, f) || within(&article.other_words, f)) {
+                let places = [&article.title_words, &article.other_words, &article.sections];
+                if !asked.iter().all(|forms| places.iter().any(|words| within(words, forms))) {
                     return None;
                 }
+                // A story that has none of the words in its headline, nor is
+                // filed under one, only mentions them.
+                let is_central = asked.is_empty()
+                    || in_title > 0
+                    || asked.iter().any(|forms| within(&article.sections, forms));
+                central += usize::from(is_central);
                 let hours = (now - article.published) as f64 / HOUR;
                 let fit = if asked.is_empty() { 1.0 } else { 1.0 + 2.0 * in_title as f64 / asked.len() as f64 };
                 // A search may be about last week; headlines are about today.
                 let fades = if asked.is_empty() { 8.0 } else { 72.0 };
+                let fit = if is_central { fit } else { fit * 0.3 };
                 let score = fit * (1.0 + article.also_reported as f64) / (1.0 + hours / fades);
                 let mut article = article.clone();
                 article.in_title = !asked.is_empty() && in_title == asked.len();
-                Some((score, article))
+                Some((score, is_central, article))
             })
             .collect();
+        if central >= ENOUGH {
+            found.retain(|(_, is_central, _)| *is_central);
+        }
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let articles = group(found.into_iter().map(|(_, article)| article).collect());
+        let articles = group(found.into_iter().map(|(_, _, article)| article).collect());
         let articles = mix(articles, asked.is_empty());
         Page {
             total: articles.len(),
+            corrected_to: None,
             topics: &TOPICS,
             articles: articles.into_iter().skip(offset).take(limit).collect(),
         }
@@ -300,6 +334,48 @@ fn count_reports(articles: &mut [Article]) {
     }
 }
 
+/// The words of a report, reduced to their stems: of its headline, and of the
+/// headline and the description.
+struct EventWords {
+    title: HashSet<String>,
+    all: HashSet<String>,
+}
+
+fn event_words(article: &Article) -> EventWords {
+    /// Said of any event.
+    const COMMON: &[&str] = &[
+        "after", "ahead", "amid", "before", "could", "day", "days", "first", "how", "latest", "live", "more", "new", "news", "over",
+        "report", "reports", "say", "says", "today", "update", "updates", "watch", "what", "when", "who", "why", "year",
+    ];
+    let stems = |words: &HashSet<String>| -> HashSet<String> {
+        words.iter().filter(|word| !COMMON.contains(&word.as_str()) && word.len() > 1).map(|word| stem(word)).collect()
+    };
+    let title = stems(&article.title_words);
+    let all = title.union(&stems(&article.other_words)).cloned().collect();
+    EventWords { title, all }
+}
+
+/// "kills", "killed" and "killing" are all "kill".
+fn stem(word: &str) -> String {
+    let endings = ["ing", "ed", "es", "s"];
+    let stem = endings.iter().find_map(|end| word.strip_suffix(end).filter(|stem| stem.chars().count() >= 4));
+    stem.unwrap_or(word).to_string()
+}
+
+fn is_same_event(a: &EventWords, b: &EventWords) -> bool {
+    let in_titles = a.title.intersection(&b.title).count();
+    let shorter = a.title.len().min(b.title.len());
+    if in_titles >= 4 && in_titles * 3 >= shorter || in_titles == 3 && shorter <= 7 {
+        return true;
+    }
+    // Headlines pick different words; the description often has the others.
+    let told = |title: &EventWords, by: &EventWords| {
+        let shared = title.title.intersection(&by.all).count();
+        shared >= 4 && shared * 5 >= title.title.len() * 3
+    };
+    in_titles >= 2 && (told(a, b) || told(b, a))
+}
+
 /// Puts reports of the same story by other publishers under the first one.
 /// Only looks at those near the top, as every pair has to be compared.
 fn group(mut articles: Vec<Article>) -> Vec<Article> {
@@ -307,20 +383,26 @@ fn group(mut articles: Vec<Article>) -> Vec<Article> {
     const DAYS_APART: i64 = 2;
     let rest = articles.split_off(articles.len().min(COMPARED));
     let mut stories: Vec<Article> = Vec::with_capacity(articles.len() + rest.len());
+    // The words of all reports of each story.
+    let mut known: Vec<Vec<EventWords>> = Vec::with_capacity(articles.len());
     for article in articles {
-        let same_story = |story: &&mut Article| {
-            let shared = story.title_words.intersection(&article.title_words).count();
-            shared >= 4
-                && shared * 2 >= story.title_words.len().min(article.title_words.len())
-                && (story.published - article.published).abs() < DAYS_APART * 86400
-        };
-        match stories.iter_mut().find(same_story) {
-            Some(story) => {
+        let words = event_words(&article);
+        let at = stories.iter().zip(&known).position(|(story, known)| {
+            (story.published - article.published).abs() < DAYS_APART * 86400
+                && known.iter().any(|known| is_same_event(known, &words))
+        });
+        match at {
+            Some(at) => {
+                let story = &mut stories[at];
+                known[at].push(words);
                 if story.source != article.source && story.also.iter().all(|other| other.source != article.source) {
                     story.also.push(Report { source: article.source, title: article.title, url: article.url });
                 }
             }
-            None => stories.push(article),
+            None => {
+                known.push(vec![words]);
+                stories.push(article);
+            }
         }
     }
     stories.extend(rest);
@@ -372,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn stories_that_only_mention_it_give_way() {
+        let mut cricket = Vec::new();
+        for (i, title) in ["Batters collapse", "Captain retires", "Bowler injured", "Rain stops play", "Openers dropped"].iter().enumerate() {
+            let mut article = story(["A", "B", "C", "D", "E"][i], title, 5);
+            article.sections = sections("A", "https://a.example/sport/cricket/some-story");
+            cricket.push(article);
+        }
+        let mut mention = story("F", "What is Boxing Day?", 1);
+        mention.other_words.insert("cricket".to_string());
+        let found = |stories| Issue::new(stories, NOW).find("cricket", None, 0, 10, NOW).total;
+        assert_eq!(found(vec![mention.clone()]), 1);
+        cricket.push(mention);
+        assert_eq!(found(cricket), 5);
+    }
+
+    #[test]
     fn stories_are_read_from_feeds() {
         let story = story("A", "Tigers &amp; lions counted", 1);
         assert_eq!(story.title, "Tigers & lions counted");
@@ -393,8 +491,9 @@ mod tests {
             NOW,
         );
         let page = issue.find("", None, 0, 10, NOW);
-        assert_eq!(page.total, 4);
-        assert!(titles(&page)[..2].iter().all(|title| title.contains("arthquake")), "{page:?}");
+        assert_eq!(page.total, 2);
+        assert!(titles(&page)[0].contains("arthquake"), "{page:?}");
+        assert_eq!(page.articles[0].also.len(), 2);
         assert_eq!(issue.find("", Some("sport"), 0, 10, NOW).total, 0);
     }
 
@@ -412,10 +511,13 @@ mod tests {
 
     #[test]
     fn one_subject_does_not_fill_the_headlines() {
-        let mut stories: Vec<_> = (0..4).map(|i| story(["A", "B", "C", "D"][i], &format!("Storm hits coast {i}"), 1)).collect();
+        let mut stories: Vec<_> = {
+            let about_a_storm = ["Storm hits coast", "Schools shut on storm coast", "Coast road under water in storm", "Storm: coast villagers return"];
+            about_a_storm.iter().zip(["A", "B", "C", "D"]).map(|(title, source)| story(source, title, 1)).collect()
+        };
         stories.extend(["Cup final tonight", "Bank cuts rates", "New comet seen"].map(|title| story("E", title, 9)));
         let page = Issue::new(stories, NOW).find("", None, 0, 4, NOW);
-        assert_eq!(titles(&page).iter().filter(|title| title.contains("Storm")).count(), 2);
+        assert_eq!(titles(&page).iter().filter(|title| title.to_lowercase().contains("storm")).count(), 2);
     }
 
     #[test]

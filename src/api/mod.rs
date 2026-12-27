@@ -689,7 +689,7 @@ pub fn serve(bind: &str, config: &Config, rate_limiter: Arc<RateLimiter>, option
     });
 
     let first_news = Arc::clone(&news_and_more);
-    std::thread::spawn(move || first_news.as_ref().as_ref().map(|live| live.news("", None, 0, 0).total));
+    std::thread::spawn(move || first_news.as_ref().as_ref().map(|live| live.news("", None, 0, 0, None).total));
 
     for request in server.incoming_requests() {
         let news_and_more = Arc::clone(&news_and_more);
@@ -928,7 +928,10 @@ fn handle_request(
                 Some(_) if !rate_limiter.consume_custom(&format!("live:{client_ip}"), 30, 60, 60) => {
                     (429, r#"{"error":"rate limit exceeded, please slow down"}"#.to_string())
                 }
-                Some(live) => answer_live(live, rate_limiter, path, &options.params(query)),
+                Some(live) => {
+                    let words = || suggesters.for_mode(index, search::SearchMode::Web);
+                    answer_live(live, rate_limiter, path, &options.params(query), words)
+                }
             };
             // Kept shorter than search results, as news go stale.
             let caching = match (status, options.public) {
@@ -1369,11 +1372,12 @@ fn handle_request(
 }
 
 /// Answers `/news`, `/images` and `/card` with a status and JSON.
-fn answer_live(
+fn answer_live<'a>(
     live: &crate::live::Live,
     rate_limiter: &RateLimiter,
     path: &str,
     params: &HashMap<String, String>,
+    words: impl Fn() -> &'a crate::autocomplete::Autocomplete,
 ) -> (u16, String) {
     const PER_PAGE: usize = 20;
     const MAX_PAGE: usize = 50;
@@ -1389,7 +1393,7 @@ fn answer_live(
     let answer = match path {
         "/news" => {
             let topic = params.get("topic").map(String::as_str).filter(|topic| !topic.is_empty());
-            let found = live.news(query, topic, (page - 1) * PER_PAGE, PER_PAGE);
+            let found = live.news(query, topic, (page - 1) * PER_PAGE, PER_PAGE, Some(words()));
             Ok(serde_json::to_string(&found).unwrap_or_default())
         }
         "/images" => live.images(query, page),
@@ -1518,8 +1522,16 @@ fn run_search(
         Some(&crate::entity::SearchContext::current_os()),
     );
     let mut results = outcome.results;
-    let (total, local_count, web_count) = (outcome.total, outcome.local_count, outcome.web_count);
-    let complete_count = outcome.complete_count;
+    let (mut total, mut local_count, mut web_count) = (outcome.total, outcome.local_count, outcome.web_count);
+    let mut complete_count = outcome.complete_count;
+    // Pages that happen to have the same numbers on them add nothing to
+    // "5 miles in km".
+    let instant_answer = crate::answers::try_answer(query_str);
+    if instant_answer.as_ref().is_some_and(|answer| crate::answers::is_complete(answer, query_str)) {
+        results.retain(|result| result.title_is_query);
+        web_count = results.iter().filter(|result| result.is_web).count();
+        (total, complete_count, local_count) = (results.len(), results.len(), results.len() - web_count);
+    }
     let took_ms_pre_rerank = started.elapsed().as_secs_f64() * 1000.0;
 
     let terms: HashSet<String> = crate::query::collect_terms(&combined_ast);
@@ -1634,7 +1646,7 @@ fn run_search(
         has_more,
         ai_reranked,
         summary,
-        instant_answer: crate::answers::try_answer(query_str).as_ref().map(InstantAnswerJson::from),
+        instant_answer: instant_answer.as_ref().map(InstantAnswerJson::from),
         did_you_mean: None,
         corrected_to: None,
         related: Vec::new(),

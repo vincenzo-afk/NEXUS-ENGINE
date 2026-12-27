@@ -83,6 +83,13 @@ pub(super) struct QueryTerm<'a> {
     pub document_frequency: usize,
 }
 
+/// "tcp vs udp".
+pub(super) fn is_comparison(word: &str) -> bool {
+    matches!(word, "vs" | "versus")
+}
+
+const ORDINALS: &[&str] = &["second", "third", "fourth", "fifth", "sixth", "seventh", "2nd", "3rd"];
+
 /// The words of a query in the order they were typed, for finding pages
 /// that have them side by side.
 pub(super) struct WordOrder<'a> {
@@ -90,9 +97,47 @@ pub(super) struct WordOrder<'a> {
     words: Vec<(u32, Vec<&'a PostingList>)>,
     /// Where "born" occurs, if the query asks who somebody is.
     born: Option<&'a PostingList>,
+    /// The words that say "most", if any, and where "second" and the like are.
+    superlatives: Vec<&'a PostingList>,
+    ordinals: Vec<&'a PostingList>,
+    /// Where "because" and the like are, if the query asks why.
+    reasons: Vec<&'a PostingList>,
+}
+
+/// Words that introduce a reason.
+const REASONS: &[&str] =
+    &["because", "due", "cause", "causes", "caused", "causing", "reason", "reasons", "result", "results", "explains", "explanation"];
+
+fn positions_in<'a>(lists: &[&'a PostingList], doc_id: DocId) -> Vec<u32> {
+    let found = lists.iter().filter_map(|list| Some(list.positions(list.doc_ids().binary_search(&doc_id).ok()?)));
+    let mut positions: Vec<u32> = found.flatten().copied().collect();
+    positions.sort_unstable();
+    positions
+}
+
+fn distance_to(positions: &[u32], from: u32) -> u32 {
+    let after = positions.partition_point(|position| *position < from);
+    let near = positions[after.saturating_sub(1)..].iter().take(2);
+    near.map(|position| position.abs_diff(from)).min().unwrap_or(u32::MAX)
 }
 
 impl WordOrder<'_> {
+    /// Whether the query asks why, and the document gives a reason in the
+    /// same breath as most of the query's words.
+    pub fn is_explained(&self, doc_id: DocId) -> bool {
+        const NEAR: u32 = 15;
+        let reasons = positions_in(&self.reasons, doc_id);
+        let words: Vec<Vec<u32>> = self.words.iter().map(|(_, lists)| positions_in(lists, doc_id)).collect();
+        reasons.iter().any(|reason| {
+            let near = words.iter().filter(|positions| distance_to(positions, *reason) <= NEAR).count();
+            near * 3 >= words.len() * 2
+        })
+    }
+
+    pub fn asks_why(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+
     /// How many neighbouring words of the query are neighbours in the
     /// document too, from `0.0` to `1.0`. Words that are not indexed still
     /// take up a place: "capital of india" is `capital`, anything, `india`.
@@ -124,6 +169,14 @@ impl WordOrder<'_> {
         const EARLY: u32 = 200;
         let first = |list: &PostingList| list.positions(list.doc_ids().binary_search(&doc_id).ok()?).first().copied();
         self.born.and_then(first).is_some_and(|position| position < EARLY)
+    }
+
+    /// Whether the document first says that something is the second or third
+    /// largest when the query asks for the largest.
+    pub fn is_runner_up(&self, doc_id: DocId, skipped: u32) -> bool {
+        let positions = |list: &&'_ PostingList| Some(list.positions(list.doc_ids().binary_search(&doc_id).ok()?).to_vec());
+        let first = self.superlatives.iter().filter_map(positions).flatten().filter(|at| *at >= skipped).min();
+        first.is_some_and(|at| self.ordinals.iter().filter_map(positions).any(|found| found.binary_search(&(at.wrapping_sub(1))).is_ok()))
     }
 
     /// How many words after the first `skipped` one has to read until every
@@ -191,8 +244,10 @@ impl<'a> Evaluator<'a> {
         flatten(node, &mut clauses);
         let (mut words, required): (Vec<_>, Vec<_>) =
             clauses.into_iter().partition(|clause| matches!(clause, QueryNode::Term(_)));
+        // Pages about one side of a comparison need not mention the other.
+        let compares = words.iter().any(|word| matches!(word, QueryNode::Term(w) if is_comparison(w)));
         words.retain(|word| !matches!(word, QueryNode::Term(w) if is_unindexable(w) || is_question_word(w)));
-        if strict.docs.len() >= ENOUGH || words.len() < 2 {
+        if (strict.docs.len() >= ENOUGH && !compares) || words.len() < 2 {
             return strict;
         }
         let mut found = MatchSet::default();
@@ -229,18 +284,33 @@ impl<'a> Evaluator<'a> {
             _ => None,
         });
         let mut asks_who = false;
+        let mut asks_why = false;
+        let mut superlatives = Vec::new();
+        let mut has_ordinal = false;
         for (place, word) in typed.enumerate() {
             asks_who |= place == 0 && word == "who";
+            asks_why |= place == 0 && word == "why";
             if is_unindexable(word) || is_question_word(word) {
                 continue;
             }
+            has_ordinal |= ORDINALS.contains(&word.as_str());
             if let Some((_, lists)) = self.word(word) {
+                if word.len() > 5 && word.ends_with("est") {
+                    superlatives.extend(lists.iter().copied());
+                }
                 words.push((place as u32, lists));
             }
         }
+        let ordinals = if superlatives.is_empty() || has_ordinal {
+            Vec::new()
+        } else {
+            ORDINALS.iter().filter_map(|word| self.postings(word).map(|(_, list)| list)).collect()
+        };
         // "the who" and "who concert" are about a band.
         let born = if asks_who && words.len() > 1 { self.postings("born").map(|(_, list)| list) } else { None };
-        (!words.is_empty()).then_some(WordOrder { words, born })
+        let reasons = if asks_why { REASONS } else { &[] };
+        let reasons = reasons.iter().filter_map(|word| self.postings(word).map(|(_, list)| list)).collect();
+        (!words.is_empty()).then_some(WordOrder { words, born, superlatives, ordinals, reasons })
     }
 
     fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {

@@ -112,6 +112,17 @@ pub struct Autocomplete {
 /// Longer titles are headlines, which nobody types.
 const LONGEST_TITLE: usize = 40;
 
+/// Hindi words often typed in Latin letters. No page has many of them, but they
+/// are not misspelled English either.
+const HINGLISH: &[&str] = &[
+    "aaya", "accha", "acchi", "achha", "achhe", "acha", "ache", "achi", "apna", "apne", "aur", "banaye", "banane",
+    "bahut", "batao", "bataye", "chahiye", "gharelu", "hain", "hota", "hoti", "hote", "iska", "iske", "kaam", "kahan",
+    "kaise", "kaisa", "kaisi", "kare", "karen", "karna", "karne", "karta", "karte", "kaun", "kaunsa", "kaunse", "kaunsi",
+    "konsa", "konsi", "kitna", "kitne", "kitni", "kiska", "kisko", "kisne", "kyon", "kyun", "kyunki", "liye", "matlab",
+    "mein", "mera", "mere", "meri", "nahi", "nahin", "naya", "nuskhe", "raha", "rahe", "rahi", "sabse", "sasta", "saste",
+    "upay", "wala", "wale", "wali", "yahan",
+];
+
 impl Autocomplete {
     /// Builds suggestions from every term that still occurs in a document.
     /// Terms are weighted by how many documents contain them (a cheap proxy
@@ -225,7 +236,7 @@ impl Autocomplete {
 
     fn closest(&self, word: &str) -> Option<&str> {
         let length = word.chars().count();
-        if length < 4 || !word.chars().all(char::is_alphabetic) || matches!(word, "NEAR") {
+        if length < 4 || !word.chars().all(char::is_alphabetic) || matches!(word, "NEAR") || HINGLISH.contains(&&*word.to_lowercase()) {
             return None;
         }
         let word = crate::text::normalize(word);
@@ -239,15 +250,21 @@ impl Autocomplete {
         let own_frequency = frequency_of(&word);
         let is_typo = own_frequency <= too_rare && !is_title();
         // A real word can be rare too, so only much more common ones count.
-        const MUCH_MORE: u32 = 500;
+        const MUCH_MORE: u32 = 200;
         let least = if own_frequency > 0 { own_frequency * MUCH_MORE } else { too_rare + 1 };
         // Searching for "vaccines" finds "vaccine", so it needs no correction.
         if !is_typo || crate::text::other_forms(&word).iter().any(|form| frequency_of(form) > too_rare) {
             return None;
         }
         // Two changes in a short word make a different word, not a typo.
-        let mut matcher = crate::spellcheck::BoundedLevenshtein::new(&word, if length < 6 { 1 } else { 2 });
+        let mut matcher = crate::spellcheck::BoundedLevenshtein::new(&word, if length < 7 { 1 } else { 2 });
         let first = word.chars().next();
+        let letters_of = |word: &str| {
+            let mut letters: Vec<char> = word.chars().collect();
+            letters.sort_unstable();
+            letters
+        };
+        let letters = letters_of(&word);
         self.terms
             .iter()
             .filter(|(_, frequency)| *frequency >= least)
@@ -258,6 +275,8 @@ impl Autocomplete {
                 // People also rarely get the first letter wrong.
                 let mut changes = matcher.distance(term)? as i32;
                 changes += i32::from(term.chars().next() != first);
+                // Letters in the wrong order are a typo, not another word.
+                changes -= i32::from(letters_of(term) == letters);
                 Some((10f64.powi(changes) / (*frequency).max(1) as f64, &**term))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)))

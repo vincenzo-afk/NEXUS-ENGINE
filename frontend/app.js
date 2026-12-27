@@ -1,13 +1,17 @@
 (function () {
   'use strict';
 
-  const PAGE_SIZE = 10;
-  const MAX_PAGES = 1000; // the server's limit
+  const MAX_RESULTS = 10000; // the server goes no further
   const HISTORY_KEY = 'nexus_search_history';
   const SAVED_KEY = 'nexus_saved_searches';
   const SITES_KEY = 'nexus_sites';
   const GROUPS_KEY = 'nexus_site_groups';
   const SETTINGS_KEY = 'nexus_settings';
+  const SHORTCUTS_KEY = 'nexus_shortcuts';
+  const PICTURE_KEY = 'nexus_background';
+  const MAX_SHORTCUTS = 12;
+  // The colours themselves are in style.css.
+  const ACCENTS = { '': 'Blue', violet: 'Violet', pink: 'Pink', red: 'Red', orange: 'Orange', green: 'Green', teal: 'Teal' };
   const GROUPS = [
     { name: 'Programming', sites: 'doc.rust-lang.org, docs.rs, rust-lang.org, developer.mozilla.org, docs.python.org, go.dev, kernel.org, github.com' },
     { name: 'Reference', sites: 'wikipedia.org, wiktionary.org, britannica.com, gutenberg.org' },
@@ -87,20 +91,138 @@
   const safeUrl = (url) => (/^https?:/i.test(url || '') ? url : '#');
 
   /* ---------- Settings (kept in this browser only) ---------- */
-  const settings = { newTab: false, news: true, units: '', ...load(SETTINGS_KEY, {}) };
+  const DEFAULTS = {
+    newTab: false, news: true, units: '', accent: '', textSize: '', background: '',
+    homeLinks: true, pageSize: 10, compact: false, remember: true,
+  };
+  const settings = { ...DEFAULTS, ...load(SETTINGS_KEY, {}) };
 
-  function changeSetting(name, value) {
+  function saveSetting(name, value) {
     settings[name] = value;
     store(SETTINGS_KEY, settings);
-    if (state.query || state.mode === 'news') search({ page: state.page, record: false });
+    applyLook();
   }
 
+  // For those that change what a search shows.
+  function changeSetting(name, value) {
+    saveSetting(name, value);
+    if (state.query || state.mode === 'news') search({ page: 1, record: false });
+  }
+
+  function applyLook() {
+    const look = document.documentElement.dataset;
+    look.accent = settings.accent;
+    look.textSize = settings.textSize;
+    look.compact = settings.compact;
+    look.homeLinks = settings.homeLinks;
+    let picture = '';
+    if (settings.background === 'picture') {
+      picture = load(PICTURE_KEY, '');
+      if (!/^data:image\/jpeg;base64,[\w+/=]+$/.test(picture)) picture = '';
+    }
+    look.background = settings.background === 'picture' && !picture ? '' : settings.background;
+    document.documentElement.style.setProperty('--picture', picture ? 'url("' + picture + '")' : 'none');
+  }
+  applyLook();
+
   function showSettings() {
+    let theme = null;
+    try { theme = localStorage.getItem('nexus-theme'); } catch { /* see load() */ }
+    $('set-theme').value = theme === 'light' || theme === 'dark' ? theme : '';
+    $('set-accent').replaceChildren(...Object.entries(ACCENTS).map(([name, label]) => {
+      const swatch = make('input', 'swatch');
+      Object.assign(swatch, { type: 'radio', name: 'accent', title: label, checked: settings.accent === name });
+      swatch.dataset.accent = name;
+      swatch.setAttribute('aria-label', label);
+      swatch.addEventListener('change', () => saveSetting('accent', name));
+      return swatch;
+    }));
+    $('set-text-size').value = settings.textSize;
+    $('set-background').value = settings.background;
+    $('set-picture-error').hidden = true;
+    $('set-home-links').checked = settings.homeLinks;
+    $('set-page-size').value = settings.pageSize;
+    $('set-compact').checked = settings.compact;
+    $('set-remember').checked = settings.remember;
     $('set-new-tab').checked = settings.newTab;
     $('set-news').checked = settings.news;
     $('set-units').value = settings.units;
+    renderShortcuts();
     $('settings').hidden = false;
-    $('set-new-tab').focus();
+    $('set-theme').focus();
+  }
+
+  function resetSettings() {
+    for (const key of [SETTINGS_KEY, PICTURE_KEY, 'nexus-theme']) {
+      try { localStorage.removeItem(key); } catch { /* see load() */ }
+    }
+    Object.assign(settings, DEFAULTS);
+    applyLook();
+    applyTheme(preferredTheme());
+    showSettings();
+  }
+
+  // Keeps a smaller copy of the picture; browsers store only about 5 MB.
+  async function choosePicture(file) {
+    const LARGEST = 1920;
+    try {
+      const picture = await createImageBitmap(file);
+      const scale = Math.min(1, LARGEST / Math.max(picture.width, picture.height));
+      const canvas = make('canvas');
+      canvas.width = Math.round(picture.width * scale);
+      canvas.height = Math.round(picture.height * scale);
+      canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
+      localStorage.setItem(PICTURE_KEY, JSON.stringify(canvas.toDataURL('image/jpeg', 0.8)));
+      $('set-picture-error').hidden = true;
+      saveSetting('background', 'picture');
+    } catch {
+      $('set-picture-error').textContent = 'This picture could not be used. Try another one.';
+      $('set-picture-error').hidden = false;
+    }
+    $('set-background').value = settings.background;
+  }
+
+  /* ---------- Shortcuts on the home page (kept in this browser only) ---------- */
+  function renderShortcuts() {
+    const shortcuts = load(SHORTCUTS_KEY, []).filter((entry) => entry && safeUrl(entry.url) !== '#');
+    $('shortcut-links').hidden = !shortcuts.length;
+    $('shortcut-links').replaceChildren(...shortcuts.map(({ name, url }) => {
+      const link = make('a', 'shortcut');
+      link.href = url;
+      link.rel = 'noopener noreferrer';
+      if (settings.newTab) link.target = '_blank';
+      const letter = make('span', 'site-icon', name.slice(0, 1).toUpperCase());
+      letter.style.setProperty('--hue', [...name].reduce((sum, c) => sum + c.charCodeAt(0) * 37, 0) % 360);
+      letter.setAttribute('aria-hidden', 'true');
+      link.append(letter, make('span', 'shortcut-name', name));
+      return link;
+    }));
+    $('shortcut-list').replaceChildren(...shortcuts.map((shortcut, i) => {
+      const row = make('li');
+      const remove = make('button', 'menu-remove', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove ' + shortcut.name);
+      remove.addEventListener('click', () => {
+        store(SHORTCUTS_KEY, shortcuts.filter((_, j) => j !== i));
+        renderShortcuts();
+      });
+      row.append(make('span', 'menu-item', shortcut.name), remove);
+      return row;
+    }));
+    $('shortcut-form').hidden = shortcuts.length >= MAX_SHORTCUTS;
+  }
+
+  function addShortcut(event) {
+    event.preventDefault();
+    const typed = $('shortcut-url').value.trim();
+    let url = null;
+    try { url = new URL(/^https?:\/\//i.test(typed) ? typed : 'https://' + typed); } catch { /* not an address */ }
+    const isAddress = url && /^https?:$/.test(url.protocol) && url.hostname.includes('.');
+    $('shortcut-url').setCustomValidity(isAddress ? '' : 'Enter an address such as example.com');
+    if (!isAddress) { $('shortcut-url').reportValidity(); return; }
+    store(SHORTCUTS_KEY, [...load(SHORTCUTS_KEY, []), { name: $('shortcut-name').value.trim() || url.hostname, url: url.href }]);
+    $('shortcut-form').reset();
+    renderShortcuts();
   }
 
   // A link to another website.
@@ -126,11 +248,14 @@
   applyTheme(preferredTheme());
   systemDark.addEventListener('change', () => applyTheme(preferredTheme()));
 
-  function toggleTheme() {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    try { localStorage.setItem('nexus-theme', next); } catch { /* see load() */ }
-    applyTheme(next);
+  function chooseTheme(theme) {
+    try {
+      if (theme) localStorage.setItem('nexus-theme', theme);
+      else localStorage.removeItem('nexus-theme');
+    } catch { /* see load() */ }
+    applyTheme(theme || preferredTheme());
   }
+  const toggleTheme = () => chooseTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 
   // The server knows four kinds of index; the other tabs are views of the web.
   const indexMode = () => (TOPICS.includes(state.mode) || LIVE.includes(state.mode) ? 'web' : state.mode);
@@ -236,7 +361,7 @@
     state.selected = -1;
     if (LIVE.includes(state.mode)) return searchLive(record);
 
-    const params = new URLSearchParams({ q: query, n: PAGE_SIZE, mode: indexMode() });
+    const params = new URLSearchParams({ q: query, n: settings.pageSize, mode: indexMode() });
     if (TOPICS.includes(state.mode)) params.set('topic', state.mode);
     if (page > 1) params.set('p', page);
     for (const [name, value] of Object.entries(filters())) if (value) params.set(name, value);
@@ -383,6 +508,8 @@
 
   function renderNews(data) {
     hideExtras();
+    $('corrected').hidden = !data.corrected_to;
+    $('corrected-to').textContent = data.corrected_to || '';
     state.results = (data.articles || []).map((article) => ({ ...article, is_web: true }));
     state.total = data.total || 0;
     results.className = 'results';
@@ -941,7 +1068,7 @@
   function renderPages() {
     const nav = $('pagination');
     const isLive = LIVE.includes(state.mode);
-    const last = Math.min(Math.ceil(state.total / (isLive ? LIVE_PAGE_SIZE[state.mode] : PAGE_SIZE)), isLive ? 50 : MAX_PAGES);
+    const last = Math.min(Math.ceil(state.total / (isLive ? LIVE_PAGE_SIZE[state.mode] : settings.pageSize)), isLive ? 50 : Math.floor(MAX_RESULTS / settings.pageSize));
     nav.replaceChildren();
     nav.hidden = last <= 1;
     if (last <= 1) return;
@@ -1082,6 +1209,7 @@
 
   /* ---------- History and saved searches (kept in this browser only) ---------- */
   function remember(query) {
+    if (!settings.remember) return;
     const rest = load(HISTORY_KEY, []).filter((entry) => entry.query !== query);
     store(HISTORY_KEY, [{ query, ts: Date.now() }, ...rest].slice(0, 50));
   }
@@ -1307,6 +1435,30 @@
   });
   $('ai-ask').addEventListener('click', askAi);
   $('settings-open').addEventListener('click', showSettings);
+  $('settings-reset').addEventListener('click', resetSettings);
+  $('set-theme').addEventListener('change', (event) => chooseTheme(event.target.value));
+  $('set-text-size').addEventListener('change', (event) => saveSetting('textSize', event.target.value));
+  $('set-background').addEventListener('change', (event) => {
+    // The setting changes once a picture is chosen.
+    if (event.target.value === 'picture') $('set-picture').click();
+    else saveSetting('background', event.target.value);
+  });
+  $('set-picture').addEventListener('change', (event) => {
+    if (event.target.files[0]) choosePicture(event.target.files[0]);
+    event.target.value = '';
+  });
+  $('set-picture').addEventListener('cancel', () => { $('set-background').value = settings.background; });
+  $('set-home-links').addEventListener('change', (event) => saveSetting('homeLinks', event.target.checked));
+  $('set-compact').addEventListener('change', (event) => saveSetting('compact', event.target.checked));
+  $('set-page-size').addEventListener('change', (event) => changeSetting('pageSize', Number(event.target.value)));
+  $('set-remember').addEventListener('change', (event) => {
+    saveSetting('remember', event.target.checked);
+    // Not to be remembered includes what already is.
+    if (!event.target.checked) store(HISTORY_KEY, []);
+  });
+  $('shortcut-url').addEventListener('input', () => $('shortcut-url').setCustomValidity(''));
+  $('shortcut-form').addEventListener('submit', addShortcut);
+  renderShortcuts();
   $('settings-close').addEventListener('click', () => { $('settings').hidden = true; });
   $('set-new-tab').addEventListener('change', (event) => changeSetting('newTab', event.target.checked));
   $('set-news').addEventListener('change', (event) => changeSetting('news', event.target.checked));
@@ -1343,7 +1495,11 @@
   const shared = new URLSearchParams(location.search);
   const sharedQuery = shared.get('q') || shared.get('title') || shared.get('url');
   if (sharedQuery) history.replaceState({ search: new URLSearchParams({ q: sharedQuery }).toString() }, '', '/');
-
+  // Entering the address of Nexus again asks for the home page, although the
+  // browser keeps the state of the page before.
+  else if (currentSearch() && !document.wasDiscarded && performance.getEntriesByType('navigation')[0]?.type === 'navigate') {
+    history.replaceState(null, '', location.href);
+  }
   // A search that finds nothing needs to know why, so ask first.
   const isSearch = Boolean(currentSearch()) || location.hash.length > 1;
   if (isSearch) loadHealth().then(restoreSearch);

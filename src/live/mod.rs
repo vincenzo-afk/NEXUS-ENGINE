@@ -11,6 +11,7 @@ pub mod images;
 pub mod news;
 
 use crate::api::result_cache::ResultCache;
+use crate::autocomplete::Autocomplete;
 use crate::error::{NexusError, Result};
 use crate::web::http::{HttpClient, HttpConfig};
 use std::time::Duration;
@@ -21,6 +22,8 @@ const KEEP: Duration = Duration::from_secs(600);
 /// Fetches live information and remembers it for a while.
 pub struct Live {
     http: HttpClient,
+    /// For what a visitor waits for but can do without.
+    quick: HttpClient,
     news: news::Newsstand,
     /// Finished answers as JSON, by what was asked for.
     answers: ResultCache<String>,
@@ -32,20 +35,58 @@ impl Live {
         if !config.live.enabled {
             return Ok(None);
         }
-        let http = HttpClient::new(HttpConfig {
+        let client = |seconds| HttpClient::new(HttpConfig {
             user_agent: config.web_crawl.user_agent.clone(),
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(seconds),
             max_redirects: 5,
             max_retries: 0,
             max_response_size_bytes: Some(4 << 20),
             ..HttpConfig::default()
-        })?;
-        Ok(Some(Live { http, news: news::Newsstand::default(), answers: ResultCache::new(500, KEEP) }))
+        });
+        Ok(Some(Live { http: client(5)?, quick: client(2)?, news: news::Newsstand::default(), answers: ResultCache::new(500, KEEP) }))
     }
 
     /// Headlines about `query`, or the top ones if it is empty.
-    pub fn news(&self, query: &str, topic: Option<&str>, offset: usize, limit: usize) -> news::Page {
-        self.news.current(&self.http).find(query, topic, offset, limit, chrono::Utc::now().timestamp())
+    pub fn news(&self, query: &str, topic: Option<&str>, offset: usize, limit: usize, words: Option<&Autocomplete>) -> news::Page {
+        let issue = self.news.current(&self.http);
+        let find = |query: &str| issue.find(query, topic, offset, limit, chrono::Utc::now().timestamp());
+        let mut found = find(query);
+        if found.total == 0 {
+            if let Some(correct) = words.and_then(|words| words.correct(query)) {
+                let better = find(&correct);
+                if better.total > 0 {
+                    found = news::Page { corrected_to: Some(correct), ..better };
+                }
+            }
+        }
+        self.describe(&mut found.articles);
+        found
+    }
+
+    /// Some publishers announce only headlines. Their pages describe the
+    /// stories, so that visitors know what a link leads to.
+    fn describe(&self, articles: &mut [news::Article]) {
+        const AT_MOST: usize = 10;
+        let nameless = articles.iter_mut().filter(|article| article.excerpt.is_empty()).take(AT_MOST);
+        std::thread::scope(|scope| {
+            for article in nameless {
+                scope.spawn(move || {
+                    let key = format!("excerpt {}", article.url);
+                    if let Some(known) = self.answers.get(&key) {
+                        article.excerpt = known;
+                        return;
+                    }
+                    let Ok(page) = self.quick.get(&article.url) else { return };
+                    if page.status == 200 {
+                        // It is at the top; the rest can be a megabyte.
+                        let head = page.body.char_indices().nth(100_000).map_or(page.body.as_str(), |(end, _)| &page.body[..end]);
+                        article.excerpt = news::shorten(&plain_text(&crate::html::extract(head).meta_description), 220);
+                    }
+                    // A page without one is not asked again either.
+                    self.answers.put(key, article.excerpt.clone());
+                });
+            }
+        });
     }
 
     /// The card for `query` as JSON, or `None` if there is nothing to show.

@@ -42,7 +42,7 @@ impl Default for RateLimitConfig {
             concurrent_request_limit: 50,
             websocket_connection_limit: 100,
             websocket_message_limit: 1000,
-            max_query_length: 256,
+            max_query_length: 2000,
             max_pagination_depth: 10_000,
             max_page_size: 100,
             max_crawl_depth: 5,
@@ -187,10 +187,11 @@ impl RateLimiter {
     }
 
     pub fn validate_query(&self, query: &str) -> Result<(), String> {
-        if query.len() > self.config.max_query_length {
+        let length = query.chars().count();
+        if length > self.config.max_query_length {
             return Err(format!(
-                "query length {} exceeds maximum of {}",
-                query.len(),
+                "the query has {} characters; at most {} are allowed",
+                length,
                 self.config.max_query_length
             ));
         }

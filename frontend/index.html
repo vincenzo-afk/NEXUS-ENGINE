@@ -46,6 +46,7 @@
       <button type="button" data-mode="health" aria-pressed="false" hidden>Health</button>
       <button type="button" data-mode="shopping" aria-pressed="false" hidden>Shopping</button>
     </div>
+    <div id="shortcut-links" class="shortcut-links" role="group" aria-label="My shortcuts" hidden></div>
 
     <nav class="head-nav" aria-label="Tools">
       <button id="history-toggle" class="icon-btn" type="button" title="History" aria-label="History" aria-expanded="false" aria-controls="history-panel">
@@ -223,6 +224,51 @@
     <div class="modal-box">
       <h2>Settings</h2>
       <div class="settings">
+        <h3>Look</h3>
+        <label>Theme
+          <select id="set-theme">
+            <option value="">Same as the device</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        <div class="settings-row" role="radiogroup" aria-label="Colour"><span>Colour</span><span id="set-accent" class="swatches"></span></div>
+        <label>Text size
+          <select id="set-text-size">
+            <option value="small">Small</option>
+            <option value="">Normal</option>
+            <option value="large">Large</option>
+            <option value="larger">Larger</option>
+          </select>
+        </label>
+        <label>Home page background
+          <select id="set-background">
+            <option value="">Plain</option>
+            <option value="dawn">Dawn</option>
+            <option value="ocean">Ocean</option>
+            <option value="forest">Forest</option>
+            <option value="picture">My picture…</option>
+          </select>
+        </label>
+        <input id="set-picture" type="file" accept="image/*" hidden>
+        <p id="set-picture-error" class="api-error" role="alert" hidden></p>
+        <h3>Home page</h3>
+        <label>Show News, Images and the other buttons <input id="set-home-links" type="checkbox"></label>
+        <ul id="shortcut-list" class="menu-list"></ul>
+        <form id="shortcut-form" class="shortcut-form">
+          <input id="shortcut-name" type="text" maxlength="30" placeholder="Name" aria-label="Name of the shortcut" required>
+          <input id="shortcut-url" type="text" inputmode="url" placeholder="example.com" aria-label="Address of the shortcut" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+          <button class="btn" type="submit">Add shortcut</button>
+        </form>
+        <h3>Results</h3>
+        <label>Results on a page
+          <select id="set-page-size">
+            <option value="10">10</option>
+            <option value="20">20</option>
+            <option value="30">30</option>
+          </select>
+        </label>
+        <label>Closer together, with shorter descriptions <input id="set-compact" type="checkbox"></label>
         <label>Open results in a new tab <input id="set-new-tab" type="checkbox"></label>
         <label>Show news in web results <input id="set-news" type="checkbox"></label>
         <label>Temperature
@@ -232,8 +278,10 @@
             <option value="f">°F</option>
           </select>
         </label>
+        <h3>Privacy</h3>
+        <label>Remember my recent searches in Nexus <input id="set-remember" type="checkbox"></label>
       </div>
-      <p>Settings stay in this browser.</p>
+      <p>Settings stay in this browser. <button id="settings-reset" class="text-btn" type="button">Reset the look and settings</button></p>
       <button id="settings-close" class="btn" type="button">Close</button>
     </div>
   </div>

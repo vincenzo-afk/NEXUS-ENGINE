@@ -4,7 +4,7 @@
 use log::info;
 use serde::{Deserialize, Serialize};
 
-use super::matching::{Evaluator, MatchSet, OptionalWord, WordOrder};
+use super::matching::{is_comparison, Evaluator, MatchSet, OptionalWord, WordOrder};
 use crate::document::{DocId, DocumentMetadata};
 use crate::index::Index;
 use crate::query::QueryNode;
@@ -338,9 +338,17 @@ fn search_with_personalization(
     if ranked.iter().any(|result| result.web.is_some()) {
         favour_other_names(&mut ranked, &title_words(query, &evaluator));
     }
+    // With a page that has every word, those without the most telling one are
+    // about something else: "asyncio gather" is not about gatherers.
+    let telling = evaluator.optional.iter().min_by_key(|word| word.slot.map_or(0, |slot| evaluator.terms[slot as usize].document_frequency));
+    if let Some(telling) = telling.filter(|_| ranked.iter().any(|result| result.missing.is_empty())) {
+        let telling = telling.text.to_string();
+        ranked.retain(|result| !result.missing.contains(&telling));
+    }
     if let Some(order) = evaluator.word_order(query) {
         favour_word_order(&mut ranked, &order);
-        favour_definitions(&mut ranked, &order);
+        favour_definitions(&mut ranked, &order, query);
+        favour_compared(&mut ranked, query);
     }
     if mode == SearchMode::Both {
         dedupe_hybrid_cross_source(index, &mut ranked, config.hybrid_dedup_min_similarity);
@@ -402,7 +410,8 @@ fn favour_word_order(ranked: &mut [Ranked], order: &WordOrder) {
 /// Raises pages that begin with what was searched for. "Paris is the capital
 /// of France" is how the page on Paris starts; others only mention somewhere
 /// that France has a capital.
-fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
+fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder, query: &QueryNode) {
+    let typed = typed_words(query);
     const LOOK_AT: usize = 60;
     const BOOST: f32 = 0.75;
     /// About two sentences. The sooner everything is said, the better.
@@ -412,6 +421,15 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
     /// page that mentions it.
     const PERSON_BOOST: f32 = 2.0;
     const PERSON_WORDS: u32 = 35;
+    /// For the second largest when the largest is asked for.
+    const RUNNER_UP_FACTOR: f32 = 0.5;
+    /// For pages that give a reason when the question is why, and for those
+    /// only called like the question.
+    const REASON_BOOST: f32 = 3.0;
+    const ONLY_CALLED_SO_FACTOR: f32 = 0.3;
+    const TITLE_BEGINS_BOOST: f32 = 1.5;
+    /// In place of the boost for having the words in the title.
+    const INITIALS_BOOST: f32 = 8.0;
     if ranked.len() > LOOK_AT {
         ranked.select_nth_unstable_by(LOOK_AT, best_first);
     }
@@ -421,8 +439,29 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder) {
         }
         // The text of a web page starts with its title, which counts already.
         let title = crate::text::words(&result.metadata.file_name).count() as u32;
+        if order.is_runner_up(result.doc_id, title) {
+            result.explanation.final_score *= RUNNER_UP_FACTOR;
+            continue;
+        }
+        if order.asks_why() {
+            // "Sky blue" is a colour, not why the sky has it.
+            if result.title_is_query {
+                result.explanation.final_score *= ONLY_CALLED_SO_FACTOR;
+            }
+            if order.is_explained(result.doc_id) {
+                result.explanation.final_score *= REASON_BOOST;
+            }
+        }
+        if !result.title_is_query && title_begins_with(&result.metadata.file_name, &typed) {
+            result.explanation.final_score *= TITLE_BEGINS_BOOST;
+        }
         let Some(read) = order.all_said_within(result.doc_id, title) else { continue };
         let mut boost = 1.0 + BOOST * (1.0 - read as f32 / OPENING_WORDS).max(0.0);
+        if let [word] = typed[..] {
+            if !result.title_is_query && read < 12 && has_initials(&result.metadata.file_name, word) {
+                boost *= (INITIALS_BOOST / result.explanation.filename_boost).max(1.0);
+            }
+        }
         if read < PERSON_WORDS && order.is_person_asked_for(result.doc_id) {
             boost *= PERSON_BOOST;
         }
@@ -555,6 +594,94 @@ fn title_is_query<'q>(title: &str, terms: impl ExactSizeIterator<Item = &'q [&'q
     })
 }
 
+/// The plain words of a query as they were typed; none if it is more than that.
+fn typed_words(query: &QueryNode) -> Vec<&str> {
+    let mut words = Vec::new();
+    // Filters for the site or the topic stand beside what was typed.
+    let mut nodes = vec![query];
+    while let Some(node) = nodes.pop() {
+        match node {
+            QueryNode::And(children) => nodes.extend(children.iter().rev()),
+            QueryNode::Term(word) => words.push(word.as_str()),
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Whether a lowercase page title, not counting a site name after it or a
+/// qualifier in brackets, has only words of the query.
+fn title_is_within_query(title: &str, terms: &[Vec<&str>]) -> bool {
+    let end = [" - ", " | ", " — ", " – ", " · ", " ("].iter().filter_map(|s| title.find(s)).min().unwrap_or(title.len());
+    let mut words = crate::text::words(&title[..end])
+        .map(|(_, word)| word)
+        .filter(|word| !crate::text::is_stopword(word))
+        .peekable();
+    words.peek().is_some() && words.all(|word| terms.iter().any(|forms| forms.contains(&word)))
+}
+
+/// Whether a title, or what follows a mark in it, begins with the words typed:
+/// "PEP 318 – Decorators for Functions" is about a "decorator".
+fn title_begins_with(title: &str, typed: &[&str]) -> bool {
+    let wanted: Vec<Vec<String>> = typed
+        .iter()
+        .filter(|word| !crate::text::is_stopword(word) && !crate::text::is_question_word(word))
+        .map(|word| crate::text::other_forms(word).into_iter().chain([word.to_string()]).collect())
+        .collect();
+    let title = title.to_lowercase();
+    let is_adult = crate::text::words(&title).any(|(_, word)| ADULT.contains(&word));
+    !wanted.is_empty() && !is_adult && title.split([':', '|', '–', '—']).flat_map(|part| part.split(" - ")).any(|part| {
+        let mut words = crate::text::words(part).map(|(_, word)| word).filter(|word| !crate::text::is_stopword(word));
+        wanted.iter().all(|forms| words.next().is_some_and(|word| forms.iter().any(|form| *form == word)))
+    })
+}
+
+/// Whether a short word is made of the first letters of a page's title:
+/// "tcp" is the Transmission Control Protocol.
+fn has_initials(title: &str, word: &str) -> bool {
+    if !(3..=6).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let title = title.to_lowercase();
+    let end = [" - ", " | ", " — ", " – ", " · ", " ("].iter().filter_map(|s| title.find(s)).min().unwrap_or(title.len());
+    let words = crate::text::words(&title[..end]).map(|(_, word)| word).filter(|word| !crate::text::is_stopword(word));
+    words.filter_map(|word| word.chars().next()).eq(word.chars())
+}
+
+/// Raises the pages about either side of a comparison: "tcp vs udp".
+fn favour_compared(ranked: &mut [Ranked], query: &QueryNode) {
+    const LOOK_AT: usize = 1000;
+    const BOOST: f32 = 20.0;
+    let typed = typed_words(query);
+    let Some(middle) = typed.iter().position(|word| is_comparison(word)) else { return };
+    let forms = |words: &[&str]| -> Vec<Vec<String>> {
+        let words = words.iter().filter(|word| !crate::text::is_stopword(word));
+        words.map(|word| {
+            let same = crate::text::other_forms(word).into_iter().filter(|form| !crate::text::is_synonym(word, form));
+            same.chain([word.to_string()]).collect()
+        }).collect()
+    };
+    let sides = [forms(&typed[..middle]), forms(&typed[middle + 1..])];
+    if sides.iter().any(Vec::is_empty) {
+        return;
+    }
+    if ranked.len() > LOOK_AT {
+        ranked.select_nth_unstable_by(LOOK_AT, best_first);
+    }
+    let sides: Vec<Vec<Vec<&str>>> =
+        sides.iter().map(|side| side.iter().map(|forms| forms.iter().map(String::as_str).collect()).collect()).collect();
+    for result in ranked.iter_mut().take(LOOK_AT) {
+        let Some(web) = result.web else { continue };
+        let names = format!("{}\n{}", result.metadata.file_name, web.meta_description).to_lowercase();
+        let is_side = |name: &str| sides.iter().any(|side| title_is_query(name, side.iter().map(Vec::as_slice)));
+        let is_short_for = |side: &[&str]| matches!(side, [word] if has_initials(&result.metadata.file_name, word));
+        if names.lines().any(is_side) || is_short_for(&typed[..middle]) || is_short_for(&typed[middle + 1..]) {
+            // Being about one of the two, it need not mention the other.
+            result.explanation.final_score *= BOOST;
+        }
+    }
+}
+
 /// Less than this much of the query's weight, and a page is about something
 /// else.
 const MIN_COVERAGE: f32 = 0.35;
@@ -597,10 +724,9 @@ fn names_a_site(query: &QueryNode) -> bool {
 fn spread_sites(ranked: &mut [Ranked], preferred: &[String]) {
     const FULL_SCORE_RESULTS: i32 = 2;
     const FURTHER_RESULT_FACTOR: f32 = 0.6;
-    const FURTHER_ARTICLE_FACTOR: f32 = 0.95;
     // Far down the list, relevance decides again.
     const LEAST_FACTOR: f32 = 0.1;
-    const LEAST_ARTICLE_FACTOR: f32 = 0.6;
+    const LEAST_ARTICLE_FACTOR: f32 = 0.3;
     // Nobody notices the exact order after the first hundred pages, and
     // sorting every match of a common word takes longer than finding them.
     const COUNTED: usize = 1000;
@@ -612,7 +738,7 @@ fn spread_sites(ranked: &mut [Ranked], preferred: &[String]) {
     let is_preferred =
         |web: &WebPageMeta| preferred.iter().any(|site| crate::webdoc::is_domain_or_subdomain(&web.domain, site));
     let factors = |site: &str| match site {
-        "wikipedia.org" => (FURTHER_ARTICLE_FACTOR, LEAST_ARTICLE_FACTOR),
+        "wikipedia.org" => (FURTHER_RESULT_FACTOR, LEAST_ARTICLE_FACTOR),
         // Also one page per subject, but among many sites on the same.
         "wikibooks.org" | "medlineplus.gov" => (0.85, 0.4),
         _ => (FURTHER_RESULT_FACTOR, LEAST_FACTOR),
@@ -721,6 +847,10 @@ fn rank<'a>(
         Some(slot) => terms[slot as usize].weight,
         None => scorer.term_weight(1),
     };
+    let unknown = evaluator.optional.iter().filter(|word| word.slot.is_none()).count() as f32;
+    let query_weight = terms.iter().map(|term| term.weight).sum::<f32>() + unknown * scorer.term_weight(1);
+    let typed = typed_words(query);
+    let is_question = typed.len() > 2 && matches!(typed[0], "how" | "why" | "who" | "what" | "when" | "where" | "which");
     let total_weight: f32 = evaluator.optional.iter().map(optional_weight).sum();
     let site_name = as_site_name(query);
     let title_words = title_words(query, evaluator);
@@ -806,8 +936,19 @@ fn rank<'a>(
         }) else {
             continue;
         };
+        // "Airplane" is what "how do airplanes fly" is about, whether or not
+        // the page says "fly".
+        let subject = if is_question && web.is_some() && !title_is_query && title_weight > 0.0 && title_is_within_query(name, &title_words) {
+            title_weight / query_weight
+        } else {
+            0.0
+        };
+        if subject > 0.0 {
+            explanation.final_score *= 1.0 + subject;
+        }
         if !missing.is_empty() {
-            explanation.final_score *= coverage.powi(4);
+            let power = if subject > 0.0 { 2.0 } else { 4.0 };
+            explanation.final_score *= coverage.powf(power);
         }
         // The Titanic was the largest liner on the ocean, but is not what
         // "largest ocean" is about.
@@ -1152,6 +1293,45 @@ mod tests {
         assert!(is("the taj mahal - site", &["taj", "mahal"]));
         assert!(!is("wikipedia", &["language"]));
         assert!(!is("language", &["english", "language"]));
+    }
+
+    #[test]
+    fn titles_begin_with_the_query_also_after_a_number() {
+        assert!(title_begins_with("PEP 318 – Decorators for Functions and Methods", &["decorator"]));
+        assert!(title_begins_with("Decorators | Handbook", &["decorator"]));
+        assert!(!title_begins_with("House painter and decorator - Wikipedia", &["decorator"]));
+        assert!(!title_begins_with("Children - Porn", &["children"]));
+        assert!(!title_begins_with("The Who", &["the"]));
+    }
+
+    #[test]
+    fn initials_stand_for_a_title() {
+        assert!(has_initials("Transmission Control Protocol - Wikipedia", "tcp"));
+        assert!(has_initials("Bank of America", "ba") == false, "two letters are too few");
+        assert!(!has_initials("Transmission Control Protocol suite", "tcp"));
+        assert!(!has_initials("Control Protocol", "tcp"));
+    }
+
+    #[test]
+    fn comparisons_find_the_page_about_either_side() {
+        let mut index = Index::new();
+        let tcp = index_web(&mut index, "https://a.example/tcp", "Transmission Control Protocol", "TCP sends data reliably and in order.");
+        for i in 0..12 {
+            index_web(&mut index, &format!("https://b.example/{i}"), "Network notes", "Ports of tcp and udp vs others, tcp udp.");
+        }
+        let found = parse_and_search(&index, "tcp vs udp", SearchMode::Web);
+        assert_eq!(found.results[0].doc_id, tcp);
+    }
+
+    #[test]
+    fn pages_without_the_most_telling_word_are_left_out() {
+        let mut index = Index::new();
+        let about = index_web(&mut index, "https://a.example/gather", "Coroutines", "Run them with asyncio gather.");
+        for i in 0..5 {
+            index_web(&mut index, &format!("https://b.example/{i}"), "Foraging", "How people gather berries.");
+        }
+        let found = parse_and_search(&index, "asyncio gather", SearchMode::Web);
+        assert_eq!(found.results.iter().map(|result| result.doc_id).collect::<Vec<_>>(), [about]);
     }
 
     #[test]

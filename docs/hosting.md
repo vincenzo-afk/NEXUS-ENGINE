@@ -13,6 +13,9 @@ get a preview address.
 | `src/api/topics.rs` | The sites behind the Recipes, Health and Shopping tabs |
 | `.github/workflows/articles.yml` | Once a month, picks the most read articles from Wikimedia's dumps and publishes them as the `articles` release |
 | `hosted/articles.py` | Reads those dumps, finds the official website of each subject in Wikidata, and fetches recipes and health topics |
+| `.github/workflows/webpages.yml` | Once a month, collects pages of well-connected websites and publishes them as the `webpages` release |
+| `hosted/webpages.py` | Picks those websites and pages from Common Crawl's open lists, and visits the home pages it lacks where `robots.txt` allows |
+| `hosted/directory.tsv` | Well-known services, described in our own words, as many let no crawler in |
 | `hosted/seeds.txt` | Other sites; the crawl follows their links |
 | `hosted/sites.jsonl` | Well-known websites that Wikidata lacks or lists with another address |
 | `hosted/nexus.toml` | Crawl limits, allowed sites and ranking |
@@ -92,6 +95,7 @@ refuse crawlers are left out. To try it locally:
 ```sh
 mkdir /tmp/data /tmp/import
 gh release download articles --pattern articles.tar.gz -O - | tar -xz -C /tmp/import
+gh release download webpages --pattern webpages.tar.gz -O - | tar -xz -C /tmp/import
 python3 hosted/articles.py health > /tmp/import/health.jsonl
 url=$(python3 hosted/articles.py list enwikibooks_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py cookbook > /tmp/import/cookbook.jsonl
@@ -99,7 +103,7 @@ url=$(python3 hosted/articles.py list hiwiki_content)
 curl -fL "$url" | bzip2 -dc | python3 hosted/articles.py pick 10000 > /tmp/import/hindi.jsonl
 # The same with tawiki_content for /tmp/import/tamil.jsonl.
 sed "s|'/data/|'/tmp/data/|" hosted/nexus.toml > /tmp/nexus.toml
-cp hosted/*.txt hosted/sites.jsonl hosted/articles.py /tmp
+cp hosted/*.txt hosted/sites.jsonl hosted/directory.tsv hosted/articles.py /tmp
 NEXUS_BIN=target/release/nexus sh hosted/build-index.sh /tmp /tmp/data /tmp/import 150000
 target/release/nexus serve --public --config /tmp/nexus.toml
 ```

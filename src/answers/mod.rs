@@ -69,22 +69,24 @@ pub fn try_answer(query: &str) -> Option<InstantAnswer> {
     }
     let lower = query.trim().trim_end_matches('?').to_lowercase();
     let lower = lower.strip_prefix("what is ").unwrap_or(&lower);
-    try_calculation(query)
-        .or_else(|| try_percentage(lower))
+    try_calculation(lower)
         .or_else(|| try_number_base(lower))
         .or_else(|| try_color(lower))
         .or_else(|| try_days_until(lower, chrono::Utc::now().date_naive()))
 }
 
-/// `"15% of 80"`.
-fn try_percentage(query: &str) -> Option<InstantAnswer> {
-    let (percent, whole) = query.split_once("% of ")?;
-    let (percent, whole): (f64, f64) = (percent.trim().parse().ok()?, whole.trim().parse().ok()?);
-    let result = percent / 100.0 * whole;
-    result.is_finite().then(|| InstantAnswer::Text {
-        kind: "percentage",
-        text: format!("{percent}% of {whole} = {}", tidy(result)),
-    })
+/// Whether `answer`, found for `query`, is all there is to say, so that pages
+/// which happen to have the same numbers on them are only noise. "9/11" and
+/// "2026-12-27" look like sums, but usually are not meant as one.
+pub fn is_complete(answer: &InstantAnswer, query: &str) -> bool {
+    match answer {
+        InstantAnswer::Calculation { .. } => {
+            let is_written_like_a_date = !query.contains(' ')
+                && query.split(['-', '/']).all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+            !is_written_like_a_date
+        }
+        _ => true,
+    }
 }
 
 /// `"255 to hex"`, `"0xff in decimal"`, `"0b101 to octal"`.
@@ -179,26 +181,31 @@ fn tidy(value: f64) -> f64 {
 }
 
 fn try_calculation(query: &str) -> Option<InstantAnswer> {
-    let trimmed = query.trim();
+    let trimmed = query.trim().trim_end_matches('=').trim_end();
+    let plain = trimmed.replace('×', "*").replace('÷', "/").replace(" of ", " @ ");
     // Only attempt this for queries that are plausibly "just math" —
     // require at least one operator and only expression-shaped
     // characters, so an ordinary text query never gets misinterpreted.
-    let looks_like_math = trimmed
+    let looks_like_math = plain
         .chars()
-        .all(|c| c.is_ascii_digit() || "+-*/^(). ".contains(c))
-        && trimmed.chars().any(|c| "+-*/^".contains(c))
-        && trimmed.chars().any(|c| c.is_ascii_digit());
+        .all(|c| c.is_ascii_digit() || "+-*/^%@(). ".contains(c))
+        && plain.trim_end_matches('%').chars().any(|c| "+-*/^%@".contains(c))
+        && plain.chars().any(|c| c.is_ascii_digit());
     if !looks_like_math {
         return None;
     }
-    let result = tidy(evaluate_expression(trimmed)?);
-    Some(InstantAnswer::Calculation {
-        expression: trimmed.to_string(),
-        result,
-    })
+    let result = evaluate_expression(&plain)?;
+    let because = match result {
+        _ if result.is_nan() && plain.contains(['/', '%']) => "dividing by zero is undefined",
+        _ if result.is_nan() => "it is not a real number",
+        _ if result.is_infinite() => "the result is too large",
+        _ => return Some(InstantAnswer::Calculation { expression: trimmed.to_string(), result: tidy(result) }),
+    };
+    Some(InstantAnswer::Text { kind: "calculation_error", text: format!("{trimmed} has no answer: {because}") })
 }
 
-/// A small recursive-descent parser/evaluator for `+ - * / ^` and
+/// A small recursive-descent parser/evaluator for `+ - * / ^ %`, "of" (written
+/// `@`) and
 /// parentheses over floating-point numbers — standard operator
 /// precedence (`^` binds tightest and right-associates, then `* /`,
 /// then `+ -`), no external expression-evaluation crate needed for
@@ -221,6 +228,8 @@ enum Tok {
     Star,
     Slash,
     Caret,
+    Percent,
+    Of,
     LParen,
     RParen,
 }
@@ -247,6 +256,14 @@ fn tokenize_expression(expr: &str) -> Option<Vec<Tok>> {
             }
             '/' => {
                 tokens.push(Tok::Slash);
+                i += 1;
+            }
+            '%' => {
+                tokens.push(Tok::Percent);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(Tok::Of);
                 i += 1;
             }
             '^' => {
@@ -277,39 +294,32 @@ fn tokenize_expression(expr: &str) -> Option<Vec<Tok>> {
 
 fn parse_add_sub(tokens: &[Tok], pos: &mut usize) -> Option<f64> {
     let mut value = parse_mul_div(tokens, pos)?;
-    loop {
-        match tokens.get(*pos) {
-            Some(Tok::Plus) => {
-                *pos += 1;
-                value += parse_mul_div(tokens, pos)?;
-            }
-            Some(Tok::Minus) => {
-                *pos += 1;
-                value -= parse_mul_div(tokens, pos)?;
-            }
-            _ => break,
+    while let Some(sign @ (Tok::Plus | Tok::Minus)) = tokens.get(*pos) {
+        *pos += 1;
+        let start = *pos;
+        let mut change = parse_mul_div(tokens, pos)?;
+        // "200 + 10%" adds 10% of the 200.
+        let is_percentage = tokens[*pos - 1] == Tok::Percent
+            && !tokens[start..*pos].iter().any(|tok| matches!(tok, Tok::Star | Tok::Slash | Tok::Of));
+        if is_percentage {
+            change *= value;
         }
+        value += if *sign == Tok::Plus { change } else { -change };
     }
     Some(value)
 }
 
 fn parse_mul_div(tokens: &[Tok], pos: &mut usize) -> Option<f64> {
+    // Not infinity, which would make 1 / (1 / 0) come out as 0.
+    let by = |divisor: f64| if divisor == 0.0 { f64::NAN } else { divisor };
     let mut value = parse_power(tokens, pos)?;
-    loop {
-        match tokens.get(*pos) {
-            Some(Tok::Star) => {
-                *pos += 1;
-                value *= parse_power(tokens, pos)?;
-            }
-            Some(Tok::Slash) => {
-                *pos += 1;
-                let divisor = parse_power(tokens, pos)?;
-                if divisor == 0.0 {
-                    return None;
-                }
-                value /= divisor;
-            }
-            _ => break,
+    while let Some(operator @ (Tok::Star | Tok::Of | Tok::Slash | Tok::Percent)) = tokens.get(*pos) {
+        *pos += 1;
+        let operand = parse_power(tokens, pos)?;
+        match operator {
+            Tok::Slash => value /= by(operand),
+            Tok::Percent => value %= by(operand),
+            _ => value *= operand,
         }
     }
     Some(value)
@@ -330,7 +340,14 @@ fn parse_unary(tokens: &[Tok], pos: &mut usize) -> Option<f64> {
         *pos += 1;
         return Some(-parse_unary(tokens, pos)?);
     }
-    parse_atom(tokens, pos)
+    let value = parse_atom(tokens, pos)?;
+    // "10 % 3" is what remains; otherwise the sign means hundredths.
+    let is_remainder = matches!(tokens.get(*pos + 1), Some(Tok::Num(_) | Tok::LParen));
+    if tokens.get(*pos) == Some(&Tok::Percent) && !is_remainder {
+        *pos += 1;
+        return Some(value / 100.0);
+    }
+    Some(value)
 }
 
 fn parse_atom(tokens: &[Tok], pos: &mut usize) -> Option<f64> {
@@ -372,6 +389,14 @@ const UNITS: &[(&str, Family, f64)] = &[
     ("cm", Family::Length, 0.01),
     ("m", Family::Length, 1.0),
     ("km", Family::Length, 1000.0),
+    ("millimeter", Family::Length, 0.001),
+    ("millimetre", Family::Length, 0.001),
+    ("centimeter", Family::Length, 0.01),
+    ("centimetre", Family::Length, 0.01),
+    ("meter", Family::Length, 1.0),
+    ("metre", Family::Length, 1.0),
+    ("kilometer", Family::Length, 1000.0),
+    ("kilometre", Family::Length, 1000.0),
     ("in", Family::Length, 0.0254),
     ("inch", Family::Length, 0.0254),
     ("inches", Family::Length, 0.0254),
@@ -387,6 +412,9 @@ const UNITS: &[(&str, Family, f64)] = &[
     ("mg", Family::Mass, 0.001),
     ("g", Family::Mass, 1.0),
     ("kg", Family::Mass, 1000.0),
+    ("gram", Family::Mass, 1.0),
+    ("kilogram", Family::Mass, 1000.0),
+    ("tonne", Family::Mass, 1000000.0),
     ("oz", Family::Mass, 28.349523125),
     ("ounce", Family::Mass, 28.349523125),
     ("lb", Family::Mass, 453.59237),
@@ -398,6 +426,9 @@ const UNITS: &[(&str, Family, f64)] = &[
     ("l", Family::Volume, 1.0),
     ("liter", Family::Volume, 1.0),
     ("liters", Family::Volume, 1.0),
+    ("litre", Family::Volume, 1.0),
+    ("milliliter", Family::Volume, 0.001),
+    ("millilitre", Family::Volume, 0.001),
     ("gal", Family::Volume, 3.785411784),
     ("gallon", Family::Volume, 3.785411784),
     ("gallons", Family::Volume, 3.785411784),
@@ -414,26 +445,32 @@ const UNITS: &[(&str, Family, f64)] = &[
 
 fn find_unit(name: &str) -> Option<&(&'static str, Family, f64)> {
     let lower = name.to_lowercase();
-    UNITS.iter().find(|(n, _, _)| *n == lower)
+    let find = |name: &str| UNITS.iter().find(|(n, _, _)| *n == name);
+    find(&lower).or_else(|| find(lower.strip_suffix('s').filter(|one| one.len() > 3)?))
 }
 
 fn try_unit_conversion(query: &str) -> Option<InstantAnswer> {
-    let lower = query.to_lowercase();
-    let lower = lower.replace(" to ", " ").replace("convert ", "");
-    let parts: Vec<&str> = lower.split_whitespace().collect();
-    // Expected shape after normalization: ["<number>", "<from-unit>", "<to-unit>"]
-    if parts.len() != 3 {
-        return None;
-    }
-    let input: f64 = parts[0].parse().ok()?;
-    let (from_name, from_family, from_factor) = find_unit(parts[1])?;
-    let (to_name, to_family, to_factor) = find_unit(parts[2])?;
+    let lower = query.trim().trim_end_matches('?').to_lowercase();
+    let lower = ["convert ", "what is "].iter().find_map(|start| lower.strip_prefix(start)).unwrap_or(&lower);
+    // "5km" is "5 km".
+    let unit_at = lower.find(|c: char| c.is_ascii_alphabetic()).filter(|at| lower[..*at].ends_with(|c: char| c.is_ascii_digit()));
+    let spaced = unit_at.map(|at| format!("{} {}", &lower[..at], &lower[at..]));
+    let parts: Vec<&str> = spaced.as_deref().unwrap_or(lower).split_whitespace().collect();
+    // An "in" between two units is no inch: "10 in to cm", "5 miles in km".
+    let (number, from, to) = match parts[..] {
+        [number, from, "to" | "in" | "into" | "as", to] | [number, from, to] => (number, from, to),
+        ["how", "many", to, "in", number, from] => (number, from, to),
+        _ => return None,
+    };
+    let input: f64 = number.parse().ok()?;
+    let (from_name, from_family, from_factor) = find_unit(from)?;
+    let (to_name, to_family, to_factor) = find_unit(to)?;
     if from_family != to_family {
         return None;
     }
 
     let result = if *from_family == Family::Temperature {
-        convert_temperature(input, parts[1], parts[2])?
+        convert_temperature(input, from, to)?
     } else {
         let base_value = input * from_factor;
         base_value / to_factor
@@ -490,8 +527,8 @@ mod tests {
     }
 
     #[test]
-    fn division_by_zero_returns_none_rather_than_infinity() {
-        assert_eq!(evaluate_expression("1 / 0"), None);
+    fn division_by_zero_is_no_number_rather_than_infinity() {
+        assert!(evaluate_expression("1 / 0").unwrap().is_nan());
     }
 
     #[test]
@@ -515,7 +552,12 @@ mod tests {
         assert_eq!(text("0xFF in decimal").unwrap(), "0xff = 255");
         assert_eq!(text("#ff8800").unwrap(), "#ff8800 = rgb(255, 136, 0) = hsl(32, 100%, 50%)");
         assert_eq!(text("#808080").unwrap(), "#808080 = rgb(128, 128, 128) = hsl(0, 0%, 50%)");
-        for ordinary in ["5 to 9", "é in hex", "#rust", "days until", "10% of people", "guide to binary"] {
+        assert_eq!(text("(50+30)% of 200").unwrap(), "(50+30)% of 200 = 160");
+        assert_eq!(text("(10% of 50) + 3").unwrap(), "(10% of 50) + 3 = 8");
+        assert_eq!(text("200 + 10%").unwrap(), "200 + 10% = 220");
+        assert_eq!(text("10 % 3").unwrap(), "10 % 3 = 1");
+        assert_eq!(text("50% * 30").unwrap(), "50% * 30 = 15");
+        for ordinary in ["100%", "5 to 9", "é in hex", "#rust", "days until", "10% of people", "guide to binary"] {
             assert_eq!(text(ordinary), None, "{ordinary}");
         }
     }
@@ -557,6 +599,33 @@ mod tests {
             }
             _ => panic!("expected a unit conversion"),
         }
+    }
+
+    #[test]
+    fn understands_the_ways_to_ask_for_a_conversion() {
+        for query in ["5 miles in km", "5 miles to km", "5miles in kilometers", "convert 5 mi km", "how many km in 5 miles?"] {
+            match try_answer(query) {
+                Some(InstantAnswer::UnitConversion { result, .. }) => assert_eq!(result, 8.0467, "{query}"),
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+        assert!(try_answer("10 in to cm").unwrap().to_string().contains("25.4"));
+        assert_eq!(try_answer("10 people in paris"), None);
+    }
+
+    #[test]
+    fn says_why_a_sum_has_no_answer() {
+        for query in ["10/0", "5 / (3 - 3)", "1/(1/0)", "5 % 0"] {
+            assert!(try_answer(query).unwrap().to_string().contains("dividing by zero"), "{query}");
+        }
+        assert!(try_answer("9^9^9").unwrap().to_string().contains("too large"));
+    }
+
+    #[test]
+    fn dates_that_look_like_sums_still_find_pages() {
+        let complete = |query| is_complete(&try_answer(query).unwrap(), query);
+        assert!(!complete("9/11") && !complete("2026-12-27"));
+        assert!(complete("10/0") && complete("12 / 5") && complete("5 miles in km"));
     }
 
     #[test]
