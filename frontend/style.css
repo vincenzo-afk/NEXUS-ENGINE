@@ -249,8 +249,8 @@ body:not(.has-results) .tabs-bar { display: none; }
 .related { margin: 8px 0 24px; }
 .related h2 { margin-bottom: 12px; font-size: 1.1rem; }
 .related-list { display: flex; flex-wrap: wrap; gap: 8px; }
-.related-list a { padding: 8px 16px; border-radius: 999px; background: var(--soft); color: var(--text); }
-.related-list a:hover { background: var(--accent-soft); }
+.related-list button { padding: 8px 16px; border-radius: 999px; background: var(--soft); color: var(--text); }
+.related-list button:hover { background: var(--accent-soft); }
 
 /* ---------- News, pictures and cards ---------- */
 .chips { display: flex; gap: 8px; margin-bottom: 14px; overflow-x: auto; scrollbar-width: none; }
@@ -262,6 +262,8 @@ body:not(.has-results) .tabs-bar { display: none; }
 .top-stories { margin-bottom: 28px; }
 .top-stories-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
 .top-stories-head h2 { font-size: 1.1rem; }
+.top-stories-head button { padding: 0; color: var(--accent); }
+.top-stories-head button:hover { text-decoration: underline; }
 .top-stories-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .top-story { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--raised); color: var(--text); font-size: .925rem; line-height: 1.4; }
 .top-story:hover b { text-decoration: underline; }
@@ -365,9 +367,8 @@ body:not(.has-results) .tabs-bar { display: none; }
 /* Fingers need bigger targets than a mouse pointer. */
 @media (pointer: coarse) {
   .icon-btn, .search-submit, .menu-remove, .pages button { min-width: 44px; min-height: 44px; }
-  .tab, .chip, .home-links button, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .related-list a, .site-menu button { min-height: 44px; }
+  .tab, .chip, .home-links button, .text-btn, .btn, .menu-item, .suggestion, .filters input, .filters select, .related-list button, .site-menu button { min-height: 44px; }
   .site-more { min-width: 44px; }
-  .related-list a { display: inline-flex; align-items: center; }
   .has-results .search-box { height: 52px; border-radius: 26px; }
   /* Below 16px, iOS zooms in when a field gets focus. */
   .filters input, .filters select { font-size: 16px; }

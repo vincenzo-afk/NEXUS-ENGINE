@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.6.5",
+    "date": "2026-12-27",
+    "changes": [
+      "What you search for in Nexus no longer appears in your browser's history. Back, forward and reload work as before."
+    ]
+  },
+  {
     "version": "0.6.4",
     "date": "2026-12-27",
     "changes": [
