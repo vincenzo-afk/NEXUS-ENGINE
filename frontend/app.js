@@ -466,11 +466,14 @@
 
     const summary = data.summary;
     $('summary').hidden = !summary;
+    showDirectAnswer(summary);
     if (summary) {
       $('summary-title').textContent = summary.title;
       $('summary-text').textContent = summary.text;
       $('summary-link').href = safeUrl(summary.url);
+      showFacts(summary, signal);
     }
+    showSiteLinks(data.site_links || []);
 
     const seconds = (data.took_ms || 0) / 1000;
     const time = seconds < 0.001 ? 'under 0.001' : seconds.toFixed(3);
@@ -502,7 +505,7 @@
 
   /* ---------- News, pictures and cards ---------- */
   function hideExtras() {
-    for (const id of ['instant-answer', 'summary', 'card', 'corrected', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
+    for (const id of ['instant-answer', 'direct-answer', 'summary', 'card', 'corrected', 'correction', 'related', 'ai-answer']) $(id).hidden = true;
     $('export-csv-btn').hidden = $('export-json-btn').hidden = true;
   }
 
@@ -714,6 +717,82 @@
     show();
     $('card').replaceChildren(make('h2', '', 'Timer'), clock, buttons);
     $('card').hidden = false;
+  }
+
+  // "Tokyo" for "capital of japan", with the sentence that says so.
+  function showDirectAnswer(summary) {
+    const box = $('direct-answer');
+    box.hidden = !(summary && summary.is_answer);
+    if (box.hidden) return;
+    const end = summary.text.search(/[.!?] (?=[A-Z])/);
+    box.replaceChildren(make('p', 'answer-main', summary.title), make('p', 'answer-why', end < 0 ? summary.text : summary.text.slice(0, end + 1)));
+  }
+
+  // They come from another server, so the results do not wait for them.
+  function showFacts(summary, signal) {
+    for (const id of ['summary-image', 'summary-kind', 'summary-facts', 'summary-more']) $(id).hidden = true;
+    if (!(state.health && state.health.live)) return;
+    let article;
+    try {
+      const { hostname, pathname } = new URL(summary.url);
+      if (hostname !== 'en.wikipedia.org') return;
+      article = decodeURIComponent(pathname.replace(/^\/wiki\//, '')).replace(/_/g, ' ');
+    } catch { return; }
+    fetch('/facts?' + new URLSearchParams({ q: article }), { signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (signal.aborted || !data) return;
+        const image = data.image;
+        if (image) {
+          const page = outsideLink('', image.page);
+          const picture = make('img');
+          picture.src = safeUrl(image.thumbnail);
+          picture.alt = image.title;
+          picture.width = image.width;
+          picture.height = image.height;
+          picture.addEventListener('error', () => { $('summary-image').hidden = true; });
+          page.append(picture);
+          $('summary-image').replaceChildren(page, make('figcaption', '', [image.author, image.license].filter(Boolean).join(' · ')));
+          $('summary-image').hidden = false;
+        }
+        if (data.description) {
+          $('summary-kind').textContent = data.description[0].toUpperCase() + data.description.slice(1);
+          $('summary-kind').hidden = false;
+        }
+        $('summary-facts').replaceChildren(...data.facts.map((fact) => {
+          const row = make('div');
+          row.append(make('dt', '', fact.name), make('dd', '', fact.value));
+          return row;
+        }));
+        $('summary-facts').hidden = !data.facts.length;
+        const more = $('summary-more');
+        const source = outsideLink('', data.source.url);
+        source.textContent = data.source.name;
+        more.replaceChildren('Facts from ', source);
+        if (data.website) {
+          const website = outsideLink('', data.website);
+          website.textContent = 'Official website';
+          more.append(' · ', website);
+        }
+        more.hidden = false;
+      })
+      .catch(() => {});
+  }
+
+  // Pages of a site under its home page.
+  function showSiteLinks(links) {
+    const first = results.firstElementChild;
+    if (!links.length || !first) return;
+    const list = make('ul', 'site-links');
+    list.setAttribute('aria-label', 'On this site');
+    list.append(...links.map((link) => {
+      const entry = outsideLink('', link.url);
+      entry.textContent = link.title;
+      const item = make('li');
+      item.append(entry);
+      return item;
+    }));
+    first.append(list);
   }
 
   function showCard(signal) {

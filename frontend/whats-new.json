@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.8.0",
+    "date": "2026-12-28",
+    "changes": [
+      "A picture and key facts about people, places, companies and films beside the results.",
+      "Direct answers to searches such as capital of Japan.",
+      "Links to the best known pages of a website under its home page."
+    ]
+  },
+  {
     "version": "0.7.1",
     "date": "2026-12-28",
     "changes": [

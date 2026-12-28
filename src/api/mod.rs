@@ -170,26 +170,94 @@ struct Summary {
     title: String,
     text: String,
     url: String,
+    /// Whether the title is the answer: "Tokyo" to "capital of japan".
+    is_answer: bool,
 }
 
-/// The article named exactly like the query, if it is among the first few
-/// results.
+/// A page of the site that was searched for by name.
+#[derive(Debug, Serialize)]
+struct SiteLink {
+    title: String,
+    url: String,
+}
+
+/// Whether the first sentence of an article says in so many words that its
+/// subject is what is asked for: "Tokyo is the capital and most populous city
+/// of Japan" for "capital of japan".
+fn says_so(text: &str, query: &str) -> bool {
+    let query = query.trim().trim_end_matches('?').to_lowercase();
+    let Some((what, whose)) = query.split_once(" of ") else { return false };
+    let what = what.split_whitespace().last().unwrap_or_default();
+    let whose = whose.strip_prefix("the ").unwrap_or(whose);
+    let words = |text: &str| crate::text::words(&text.to_lowercase()).map(|(_, word)| word.to_string()).collect::<Vec<_>>();
+    let (whose, text) = (words(whose), words(text.split_inclusive(". ").next().unwrap_or_default()));
+    let is = text.iter().position(|word| word == "is" || word == "are" || word == "was").unwrap_or(text.len());
+    let said = text[is..].iter().position(|word| word == what).map_or(text.len(), |at| is + at);
+    !whose.is_empty() && text[said..].windows(whose.len()).any(|near| near == whose)
+}
+
+/// The best pages of the site whose home page is the first result for its
+/// name, for going straight there.
+fn site_links(
+    results: &[search::engine::SearchResult],
+    index: &Index,
+    search_site: impl Fn(&str) -> Vec<search::engine::SearchResult>,
+) -> Vec<SiteLink> {
+    const MOST: usize = 4;
+    const LONGEST: usize = 48;
+    let home = results.first().filter(|first| first.title_is_query);
+    let Some(home) = home.and_then(|first| index.web.get(first.doc_id)) else { return Vec::new() };
+    let path = |url: &str| url.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map_or(String::new(), |(_, path)| path.to_string());
+    if !path(&home.url).is_empty() {
+        return Vec::new();
+    }
+    // "youtube.com/premium", not one of its millions of videos.
+    let is_well_known = |page: &crate::webdoc::WebPageMeta| {
+        let path = path(&page.url);
+        let parts = path.trim_end_matches('/').split('/');
+        // "/de/" and "/en-gb/" are for other countries.
+        let is_translated = path.split('/').any(|part| part.len() == 2 || (part.len() == 5 && matches!(part.as_bytes()[2], b'-' | b'_')));
+        page.pagerank > 0.0 && parts.count() <= 2 && !is_translated && !path.contains(|c: char| c.is_ascii_digit() || matches!(c, '?' | '%' | '=' | '~'))
+    };
+    let name = home.title.trim().to_lowercase();
+    let mut links: Vec<SiteLink> = Vec::new();
+    for found in search_site(crate::webdoc::site_of(&home.domain)) {
+        let Some(page) = index.web.get(found.doc_id) else { continue };
+        // "Careers | Example": which site it is goes without saying.
+        let title = page.title.split(['|', '–', '—', '·']).flat_map(|part| part.split(" - ")).map(str::trim);
+        let Some(title) = title.into_iter().find(|part| !part.is_empty() && !name.contains(&part.to_lowercase())) else { continue };
+        let is_new = !links.iter().any(|link| link.title.eq_ignore_ascii_case(title));
+        if path(&page.url).is_empty() || !is_new || !is_well_known(page) || title.chars().count() > LONGEST {
+            continue;
+        }
+        links.push(SiteLink { title: title.to_string(), url: page.url.clone() });
+        if links.len() == MOST {
+            break;
+        }
+    }
+    // One or two look like an accident.
+    if links.len() < 3 { Vec::new() } else { links }
+}
+
+/// The article that is the answer or is named exactly like the query, if it
+/// is among the first few results.
 fn summarize(
     index: &Index,
     content_cache: &ContentCache,
     results: &[search::engine::SearchResult],
+    query: &str,
 ) -> Option<Summary> {
-    results.iter().take(3).filter(|r| r.title_is_query).find_map(|r| {
+    results.iter().take(3).enumerate().filter(|(i, r)| r.title_is_query || (*i == 0 && r.is_answer)).find_map(|(_, r)| {
         let page = index.web.get(r.doc_id)?;
         if crate::webdoc::site_of(&page.domain) != "wikipedia.org" {
             return None;
         }
         let content = content_cache.load(r.doc_id).ok()?;
-        Some(Summary {
-            title: page.title.trim_end_matches(" - Wikipedia").to_string(),
-            text: snippet::opening(&content)?,
-            url: page.url.clone(),
-        })
+        let title = page.title.trim_end_matches(" - Wikipedia").to_string();
+        // What the encyclopedia puts after a number that will change.
+        let text = snippet::opening(&content)?.replace("[update]", "");
+        let is_answer = r.is_answer && !title.starts_with("List of") && (r.title_is_query || says_so(&text, query));
+        (r.title_is_query || is_answer).then(|| Summary { title, text, url: page.url.clone(), is_answer })
     })
 }
 
@@ -220,6 +288,9 @@ struct ApiResponse {
     /// What the subject is, if the index has an article about exactly that.
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<Summary>,
+    /// Pages of the site that the first result is the home page of.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    site_links: Vec<SiteLink>,
     /// An instant-answer card for arithmetic/unit-conversion queries
     /// (`crate::answers::try_answer`), e.g. `"2 + 2"` or
     /// `"10 km to miles"`. `null` for ordinary queries — the frontend
@@ -342,7 +413,7 @@ fn request_is_authorized(request: &tiny_http::Request, config: &Config) -> bool 
 }
 
 fn is_protected_api_path(path: &str) -> bool {
-    matches!(path, "/search" | "/suggest" | "/news" | "/images" | "/card" | "/ask" | "/metrics" | "/open" | "/view")
+    matches!(path, "/search" | "/suggest" | "/news" | "/images" | "/card" | "/facts" | "/ask" | "/metrics" | "/open" | "/view")
         || path.starts_with("/view/")
 }
 
@@ -881,7 +952,7 @@ fn handle_request(
                 // live check when you actually want it.
                 "tor_configured": config.tor.enabled && !options.public,
                 "api_keys": options.key_signer.is_some() && !config.security.api_require_auth,
-                // Whether /news, /images and /card work here.
+                // Whether /news, /images, /card and /facts work here.
                 "live": live.is_some(),
                 "topics": topics,
                 "ai_configured": config.ai.enabled && !config.ai.api_key.is_empty(),
@@ -929,7 +1000,7 @@ fn handle_request(
             }
             let _ = request.respond(response);
         }
-        "/news" | "/images" | "/card" => {
+        "/news" | "/images" | "/card" | "/facts" => {
             let (status, body) = match live {
                 None => (404, r#"{"error":"live information is turned off on this server"}"#.to_string()),
                 Some(_) if !rate_limiter.consume_custom(&format!("live:{client_ip}"), 30, 60, 60) => {
@@ -1378,7 +1449,7 @@ fn handle_request(
     }
 }
 
-/// Answers `/news`, `/images` and `/card` with a status and JSON.
+/// Answers `/news`, `/images`, `/card` and `/facts` with a status and JSON.
 fn answer_live<'a>(
     live: &crate::live::Live,
     rate_limiter: &RateLimiter,
@@ -1404,6 +1475,7 @@ fn answer_live<'a>(
             Ok(serde_json::to_string(&found).unwrap_or_default())
         }
         "/images" => live.images(query, page),
+        "/facts" => live.facts(query).map(|facts| facts.unwrap_or_else(|| "null".to_string())),
         _ => live.card(query).map(|card| card.unwrap_or_else(|| "null".to_string())),
     };
     answer.map_or_else(
@@ -1577,7 +1649,20 @@ fn run_search(
     }
     let took_ms = if rerank_requested { started.elapsed().as_secs_f64() * 1000.0 } else { took_ms_pre_rerank };
 
-    let summary = if offset == 0 { summarize(index, content_cache, &results) } else { None };
+    let summary = if offset == 0 { summarize(index, content_cache, &results, query_str) } else { None };
+    // A word that is on every other page takes too long to look for twice.
+    let site_links = if offset == 0 && total < 20_000 && !params.contains_key("site") {
+        site_links(&results, index, |site| {
+            let within = QueryNode::And(vec![combined_ast.clone(), QueryNode::FilterSite(site.to_string())]);
+            search::search_personalized(
+                index, &within, ranking, 0, 50, None, mode, &personalization,
+                Some(&crate::entity::SearchContext::current_os()),
+            )
+            .results
+        })
+    } else {
+        Vec::new()
+    };
     let results = results
         .into_iter()
         .enumerate()
@@ -1594,7 +1679,7 @@ fn run_search(
                     // already shows above the excerpt.
                     let body = c.trim_start();
                     let body = web_meta.and_then(|_| body.strip_prefix(r.file_name.trim())).unwrap_or(body);
-                    snippet::generate_from_content(body, &terms).text
+                    snippet::generate_from_content(body, &terms).text.replace("[update]", "")
                 })
                 .unwrap_or_default();
 
@@ -1653,6 +1738,7 @@ fn run_search(
         has_more,
         ai_reranked,
         summary,
+        site_links,
         instant_answer: instant_answer.as_ref().map(InstantAnswerJson::from),
         did_you_mean: None,
         corrected_to: None,
@@ -1927,6 +2013,16 @@ mod tests {
             },
         );
         doc_id
+    }
+
+    #[test]
+    fn answers_are_shown_only_if_the_article_says_so() {
+        let tokyo = "Tokyo, officially the Tokyo Metropolis, is the capital and most populous city of Japan. It is large.";
+        assert!(says_so(tokyo, "capital of japan"));
+        assert!(says_so(tokyo, "What is the capital of Japan?"));
+        assert!(!says_so(tokyo, "capital of korea"));
+        assert!(!says_so("This is a song written in 1984 by two authors.", "author of 1984"));
+        assert!(!says_so(tokyo, "tokyo"));
     }
 
     #[test]

@@ -35,6 +35,16 @@ pub struct Images {
     pub has_more: bool,
 }
 
+/// The picture with this file name, if it may be shown.
+pub fn named(file: &str, get: impl Fn(&str) -> Result<Value>) -> Result<Option<Image>> {
+    let file = urlencoding::encode(file).into_owned();
+    let reply = get(&format!(
+        "{COMMONS}?action=query&format=json&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiurlwidth=330\
+         &iiextmetadatafilter=LicenseShortName%7CArtist%7CCategories&titles=File%3A{file}"
+    ))?;
+    Ok(read(&reply).into_iter().next())
+}
+
 /// Page `page` (from 1) of the pictures for `query`.
 pub fn find(query: &str, page: usize, get: impl Fn(&str) -> Result<Value>) -> Result<Images> {
     let words = urlencoding::encode(query.trim()).into_owned();
