@@ -268,14 +268,38 @@ pub fn extract_xml(source: &str) -> String {
 /// Extracts text from PDF bytes. PDF parsing has a long tail of malformed
 /// real-world files, so failures are swallowed into an empty string
 /// (callers should treat an empty result as "could not extract, index
-/// with an empty body / rely on metadata only") rather than aborting.
+/// with an empty body / rely on metadata only") rather than aborting. The
+/// parser panics on some of them, which must not end a crawl of thousands of
+/// pages.
 pub fn extract_pdf(bytes: &[u8]) -> String {
-    pdf_extract::extract_text_from_mem(bytes).unwrap_or_default()
+    std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes).unwrap_or_default()).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pdf_that_the_parser_panics_on_has_no_text() {
+        // A line width without a number, as on a real page.
+        let content = "w";
+        let parts = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources << >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let mut pdf = "%PDF-1.4\n".to_string();
+        let mut table = "xref\n0 5\n0000000000 65535 f \n".to_string();
+        for (i, part) in parts.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", pdf.len());
+            pdf += &format!("{} 0 obj\n{part}\nendobj\n", i + 1);
+        }
+        let start = pdf.len();
+        pdf += &format!("{table}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF");
+        assert!(std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(pdf.as_bytes())).is_err(), "no longer panics");
+        assert_eq!(extract_pdf(pdf.as_bytes()), "");
+    }
 
     #[test]
     fn format_inferred_from_extension() {
