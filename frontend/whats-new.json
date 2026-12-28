@@ -1,5 +1,12 @@
 [
   {
+    "version": "0.7.1",
+    "date": "2026-12-28",
+    "changes": [
+      "Searches such as capital of Japan or goddess of love show the page about the answer first more often."
+    ]
+  },
+  {
     "version": "0.7.0",
     "date": "2026-12-28",
     "changes": [
