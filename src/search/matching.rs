@@ -102,6 +102,10 @@ pub(super) struct WordOrder<'a> {
     ordinals: Vec<&'a PostingList>,
     /// Where "because" and the like are, if the query asks why.
     reasons: Vec<&'a PostingList>,
+    /// The place of the "of" in "capital of japan".
+    of: Option<u32>,
+    /// Where "born" occurs, for telling biographies apart if there is an "of".
+    births: Option<&'a PostingList>,
 }
 
 /// Words that introduce a reason.
@@ -113,6 +117,13 @@ fn positions_in<'a>(lists: &[&'a PostingList], doc_id: DocId) -> Vec<u32> {
     let mut positions: Vec<u32> = found.flatten().copied().collect();
     positions.sort_unstable();
     positions
+}
+
+/// Biographies say early on when somebody was born.
+fn is_biography(born: Option<&PostingList>, doc_id: DocId) -> bool {
+    const EARLY: u32 = 200;
+    let first = |list: &PostingList| list.positions(list.doc_ids().binary_search(&doc_id).ok()?).first().copied();
+    born.and_then(first).is_some_and(|position| position < EARLY)
 }
 
 fn distance_to(positions: &[u32], from: u32) -> u32 {
@@ -136,6 +147,30 @@ impl WordOrder<'_> {
 
     pub fn asks_why(&self) -> bool {
         !self.reasons.is_empty()
+    }
+
+    /// Whether the document opens by saying that something is what the query
+    /// asks for: "Tokyo is the capital and most populous city of Japan" for
+    /// "capital of japan". The first `skipped` words are its title. If that has
+    /// words of the query, the page is about capitals or Japan, not the answer.
+    /// Biographies do not count: many people were king of England.
+    /// `is_called_so` is whether the query is the title or another name of it.
+    pub fn is_answer(&self, doc_id: DocId, skipped: u32, is_called_so: bool) -> bool {
+        // Further on, airports say which capital they are near.
+        const EARLY: u32 = 14;
+        const NEAR: u32 = 6;
+        let Some(of) = self.of else { return false };
+        let Some((_, what)) = self.words.iter().find(|(place, _)| place + 1 == of) else { return false };
+        let whose: Vec<Vec<u32>> =
+            self.words.iter().filter(|(place, _)| *place > of).map(|(_, lists)| positions_in(lists, doc_id)).collect();
+        let what = positions_in(what, doc_id);
+        let is_named = |positions: &Vec<u32>| positions.first().is_some_and(|at| *at < skipped);
+        if whose.is_empty() || is_named(&what) || whose.iter().any(is_named) || is_biography(self.births, doc_id) {
+            return false;
+        }
+        is_called_so || what.iter().take_while(|at| **at < skipped + EARLY).any(|at| {
+            whose.iter().all(|positions| positions.iter().any(|after| after > at && after - at <= NEAR))
+        })
     }
 
     /// How many neighbouring words of the query are neighbours in the
@@ -166,9 +201,7 @@ impl WordOrder<'_> {
     /// Whether the query asks for a person and the document is about one:
     /// biographies say early on when somebody was born.
     pub fn is_person_asked_for(&self, doc_id: DocId) -> bool {
-        const EARLY: u32 = 200;
-        let first = |list: &PostingList| list.positions(list.doc_ids().binary_search(&doc_id).ok()?).first().copied();
-        self.born.and_then(first).is_some_and(|position| position < EARLY)
+        is_biography(self.born, doc_id)
     }
 
     /// Whether the document first says that something is the second or third
@@ -285,11 +318,15 @@ impl<'a> Evaluator<'a> {
         });
         let mut asks_who = false;
         let mut asks_why = false;
+        let mut of = None;
         let mut superlatives = Vec::new();
         let mut has_ordinal = false;
         for (place, word) in typed.enumerate() {
             asks_who |= place == 0 && word == "who";
             asks_why |= place == 0 && word == "why";
+            if word == "of" {
+                of = of.or(Some(place as u32));
+            }
             if is_unindexable(word) || is_question_word(word) {
                 continue;
             }
@@ -308,9 +345,10 @@ impl<'a> Evaluator<'a> {
         };
         // "the who" and "who concert" are about a band.
         let born = if asks_who && words.len() > 1 { self.postings("born").map(|(_, list)| list) } else { None };
+        let births = if of.is_some() { self.postings("born").map(|(_, list)| list) } else { None };
         let reasons = if asks_why { REASONS } else { &[] };
         let reasons = reasons.iter().filter_map(|word| self.postings(word).map(|(_, list)| list)).collect();
-        (!words.is_empty()).then_some(WordOrder { words, born, superlatives, ordinals, reasons })
+        (!words.is_empty()).then_some(WordOrder { words, born, superlatives, ordinals, reasons, of, births })
     }
 
     fn excluded(&mut self, node: &'a QueryNode) -> MatchSet {

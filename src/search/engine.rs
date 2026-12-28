@@ -434,6 +434,8 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder, query: &QueryNod
     const REASON_BOOST: f32 = 3.0;
     const ONLY_CALLED_SO_FACTOR: f32 = 0.3;
     const TITLE_BEGINS_BOOST: f32 = 1.5;
+    /// For Tokyo when the capital of Japan is asked for.
+    const ANSWER_BOOST: f32 = 6.0;
     /// In place of the boost for having the words in the title.
     const INITIALS_BOOST: f32 = 8.0;
     if ranked.len() > LOOK_AT {
@@ -470,6 +472,9 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder, query: &QueryNod
         }
         if read < PERSON_WORDS && order.is_person_asked_for(result.doc_id) {
             boost *= PERSON_BOOST;
+        }
+        if order.is_answer(result.doc_id, title, result.title_is_query) {
+            boost *= ANSWER_BOOST;
         }
         result.explanation.exact_match_boost *= boost;
         result.explanation.final_score *= boost;
@@ -1441,6 +1446,27 @@ mod tests {
         let found = parse_and_search(&index, "capital of india", SearchMode::Web).results;
         assert_eq!(found[0].file_name, "Two");
         assert!(found[0].score > found[1].score * 1.4);
+    }
+
+    #[test]
+    fn a_page_that_opens_as_the_answer_beats_pages_named_like_the_question() {
+        let mut index = Index::new();
+        let rest = "It has a long history and many people live there. ".repeat(10);
+        let pages = [
+            ("Capital punishment in Japan", "Death is a legal penalty in the country."),
+            ("Tokyo", "Tokyo, officially the Tokyo Metropolis, is the capital and most populous city of Japan."),
+            ("Narita Airport", "Narita Airport is a large airport some way to the east that serves many visitors and Tokyo, the capital of Japan."),
+            ("Old Ruler", "Old Ruler was king of Japan. Old Ruler was born in a village."),
+            ("Crown", "The crown is worn by the king of Japan."),
+        ];
+        for (i, (title, text)) in pages.iter().enumerate() {
+            index_web(&mut index, &format!("https://site{i}.org/"), title, &format!("{title} {text} {rest}"));
+        }
+        let first = |query: &str| parse_and_search(&index, query, SearchMode::Web).results[0].file_name.clone();
+        assert_eq!(first("capital of japan"), "Tokyo");
+        assert_eq!(first("what is the capital of japan"), "Tokyo");
+        // Many people were king; none of them is what the word means.
+        assert_eq!(first("king of japan"), "Crown");
     }
 
     #[test]
