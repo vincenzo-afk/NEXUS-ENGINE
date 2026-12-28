@@ -1,12 +1,14 @@
 //! What an index cannot hold because it changes by the hour: headlines from
-//! publishers' own feeds, freely licensed pictures, and cards for weather,
-//! exchange rates, the time elsewhere and word meanings.
+//! publishers' own feeds, freely licensed pictures, facts about well known
+//! subjects, and cards for weather, exchange rates, the time elsewhere and
+//! word meanings.
 //!
 //! This is the only part of a search that asks other servers, so it is off
 //! unless `[live] enabled = true`. Those servers see the words searched for,
 //! never who searched: every request is made by this server.
 
 pub mod cards;
+pub mod facts;
 pub mod images;
 pub mod news;
 
@@ -24,6 +26,8 @@ pub struct Live {
     http: HttpClient,
     /// For what a visitor waits for but can do without.
     quick: HttpClient,
+    /// For large answers that nothing waits for.
+    patient: HttpClient,
     news: news::Newsstand,
     /// Finished answers as JSON, by what was asked for.
     answers: ResultCache<String>,
@@ -43,7 +47,7 @@ impl Live {
             max_response_size_bytes: Some(4 << 20),
             ..HttpConfig::default()
         });
-        Ok(Some(Live { http: client(5)?, quick: client(2)?, news: news::Newsstand::default(), answers: ResultCache::new(500, KEEP) }))
+        Ok(Some(Live { http: client(5)?, quick: client(2)?, patient: client(10)?, news: news::Newsstand::default(), answers: ResultCache::new(500, KEEP) }))
     }
 
     /// Headlines about `query`, or the top ones if it is empty.
@@ -96,10 +100,24 @@ impl Live {
         if let Some(known) = self.answers.get(&key) {
             return Ok(Some(known));
         }
-        let Some(card) = cards::answer(&request, |url| self.json(url))? else { return Ok(None) };
+        let Some(card) = cards::answer(&request, |url| json(&self.http, url))? else { return Ok(None) };
         let card = card.to_string();
         self.answers.put(key, card.clone());
         Ok(Some(card))
+    }
+
+    /// Facts about the subject of the encyclopedia article `title` as JSON.
+    pub fn facts(&self, title: &str) -> Result<Option<String>> {
+        let key = format!("facts {title}");
+        let known = match self.answers.get(&key) {
+            Some(known) => known,
+            None => {
+                let found = facts::find(title, |url| json(&self.patient, url))?.map(|facts| facts.to_string()).unwrap_or_default();
+                self.answers.put(key, found.clone());
+                found
+            }
+        };
+        Ok(Some(known).filter(|facts| !facts.is_empty()))
     }
 
     /// Pictures of `query` as JSON.
@@ -108,20 +126,20 @@ impl Live {
         if let Some(known) = self.answers.get(&key) {
             return Ok(known);
         }
-        let found = images::find(query, page, |url| self.json(url))?;
+        let found = images::find(query, page, |url| json(&self.http, url))?;
         let found = serde_json::to_string(&found).unwrap_or_default();
         self.answers.put(key, found.clone());
         Ok(found)
     }
+}
 
-    /// Fetches a JSON document; `Null` if the server has no such thing.
-    fn json(&self, url: &str) -> Result<serde_json::Value> {
-        let response = self.http.get(url)?;
-        match response.status {
-            200 => serde_json::from_str(&response.body).map_err(|e| NexusError::http(url, e.to_string())),
-            404 => Ok(serde_json::Value::Null),
-            status => Err(NexusError::http(url, format!("HTTP {status}"))),
-        }
+/// Fetches a JSON document; `Null` if the server has no such thing.
+fn json(http: &HttpClient, url: &str) -> Result<serde_json::Value> {
+    let response = http.get(url)?;
+    match response.status {
+        200 => serde_json::from_str(&response.body).map_err(|e| NexusError::http(url, e.to_string())),
+        404 => Ok(serde_json::Value::Null),
+        status => Err(NexusError::http(url, format!("HTTP {status}"))),
     }
 }
 

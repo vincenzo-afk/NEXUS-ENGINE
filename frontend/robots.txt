@@ -5,6 +5,7 @@ Disallow: /suggest
 Disallow: /news
 Disallow: /images
 Disallow: /card
+Disallow: /facts
 Disallow: /ask
 Disallow: /view
 Disallow: /api/

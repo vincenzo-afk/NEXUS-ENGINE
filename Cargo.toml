@@ -1,6 +1,6 @@
 [package]
 name = "nexus"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 authors = ["Nexus Contributors"]
 description = "Nexus - a privacy-first, universal search engine: crawler, PageRank, dedup, and BM25-based ranking"

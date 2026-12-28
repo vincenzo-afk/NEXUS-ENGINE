@@ -108,6 +108,8 @@ pub struct SearchResult {
     pub best_chunk_span: Option<(u32, u32)>,
     /// `true` if the title is what was searched for, word for word.
     pub title_is_query: bool,
+    /// `true` for Tokyo when the capital of Japan is searched for.
+    pub is_answer: bool,
     /// Words of the query that this document does not contain. Only with
     /// [`crate::config::RankingConfig::partial_matches`].
     pub missing: Vec<String>,
@@ -475,6 +477,7 @@ fn favour_definitions(ranked: &mut [Ranked], order: &WordOrder, query: &QueryNod
         }
         if order.is_answer(result.doc_id, title, result.title_is_query) {
             boost *= ANSWER_BOOST;
+            result.is_answer = true;
         }
         result.explanation.exact_match_boost *= boost;
         result.explanation.final_score *= boost;
@@ -793,6 +796,7 @@ struct Ranked<'a> {
     normalized_score: Option<f32>,
     best_chunk_span: Option<(u32, u32)>,
     title_is_query: bool,
+    is_answer: bool,
     missing: Vec<String>,
     /// What the score was multiplied by for lacking them.
     incomplete: f32,
@@ -818,6 +822,7 @@ impl Ranked<'_> {
             normalized_score: self.normalized_score.unwrap_or(self.score()),
             best_chunk_span: self.best_chunk_span,
             title_is_query: self.title_is_query,
+            is_answer: self.is_answer,
             missing: self.missing,
             explanation: self.explanation,
         }
@@ -1036,6 +1041,7 @@ fn rank<'a>(
             normalized_score: None,
             best_chunk_span,
             title_is_query,
+            is_answer: false,
             missing,
             incomplete,
         });

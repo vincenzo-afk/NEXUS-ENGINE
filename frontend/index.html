@@ -134,15 +134,20 @@
       <p id="corrected" class="correction" hidden>Showing results for <b id="corrected-to"></b></p>
       <p id="correction" class="correction" hidden>Did you mean <button id="correction-btn" type="button"></button>?</p>
       <div id="instant-answer" class="answer" role="status" hidden></div>
+      <section id="direct-answer" class="answer" aria-label="Answer" hidden></section>
       <section id="card" class="card" aria-live="polite" hidden></section>
       <div id="ai-answer" class="ai-answer" hidden>
         <button id="ai-ask" class="btn" type="button">Answer from these pages</button>
         <div id="ai-text" aria-live="polite"></div>
       </div>
       <section id="summary" class="summary" aria-labelledby="summary-title" hidden>
+        <figure id="summary-image" class="summary-image" hidden></figure>
         <h2 id="summary-title"></h2>
+        <p id="summary-kind" class="summary-kind" hidden></p>
         <p id="summary-text"></p>
         <p class="summary-source">From <a id="summary-link" rel="noopener noreferrer">Wikipedia</a>, licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" rel="noopener noreferrer">CC BY-SA 4.0</a></p>
+        <dl id="summary-facts" class="facts" hidden></dl>
+        <p id="summary-more" class="summary-source" hidden></p>
       </section>
       <div id="results-list" class="results" role="list"></div>
       <section id="related" class="related" aria-label="Related searches" hidden>

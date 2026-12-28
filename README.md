@@ -204,7 +204,7 @@ nexus serve --bind 127.0.0.1:8080
 | `GET` | `/api/v1/news` | Recent news stories about `q`, or the headlines without it; needs a key and `[live]`. |
 | `GET` | `/api/v1/page?url=...` | Returns the stored text of a result, or with `q` only the passages about it; needs a key. Takes up to 5 addresses separated by spaces, `start` and `max_chars` for long pages, and `format`. |
 | `POST` | `/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) server with the tools `search`, `read_page` and, with `[live]`, `news`. A key is optional. |
-| `GET` | `/news`, `/images`, `/card` | Live news, pictures and answer cards for `q`; only with `[live]`. |
+| `GET` | `/news`, `/images`, `/card`, `/facts` | Live news, pictures and answer cards for `q`, and facts about the article titled `q`; only with `[live]`. |
 | `GET` | `/version` | Returns the version and the build of the interface, so open pages can notice an update. |
 | `GET` | `/suggest` | Returns completions for a partial query, taken only from the documents `mode` covers (default `web`). |
 | `GET` | `/ask` | Returns an AI-assisted, citation-grounded answer when optional AI configuration is enabled. |
